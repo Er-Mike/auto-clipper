@@ -1,0 +1,32 @@
+{
+  "history": {
+    "01_the_fat_body_is_not_worthy.mp4:20656340": {
+      "file": "01_the_fat_body_is_not_worthy.mp4",
+      "publish_id": "v_inbox_file~v2.7717261846465710102",
+      "status": "PROCESSING_UPLOAD",
+      "published_at": "2026-12-09 12:21:26",
+      "post_title": "Before and after photos, especially on a weight loss journey, are incredibly..."
+    }
+  },
+  "schedule": [
+    {
+      "file": "01_the_fat_body_is_not_worthy.mp4",
+      "post_title": "Before and after photos, especially on a weight loss journey, are incredibly...",
+      "description": "You already know she's gonna have the most bulls**t opinion when her TikTok begins. The fat body is not worthy, but the thin body. Fair point or way too harsh? Let's hear your verdict.",
+      "hashtags": [
+        "#tiktokbegins",
+        "#thinbody",
+        "#fatbody",
+        "#lossjourney",
+        "#realtalk",
+        "#commentary",
+        "#fyp"
+      ],
+      "scheduled_at": "2026-12-09 12:18:19",
+      "scheduled_epoch": 1796815099.77,
+      "status": "PROCESSING_UPLOAD",
+      "publish_id": "v_inbox_file~v2.7717261846465710102",
+      "published_at": "2026-12-09 12:21:26"
+    }
+  ]
+}

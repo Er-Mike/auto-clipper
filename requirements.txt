@@ -1,0 +1,12 @@
+yt-dlp>=2025.1.1
+faster-whisper>=1.1.0
+# CUDA 12 runtime libs for CTranslate2 (cuBLAS + cuDNN 9), installed from pip so no system CUDA toolkit is needed
+nvidia-cublas-cu12
+nvidia-cudnn-cu12==9.*
+opencv-python-headless>=4.9
+mediapipe==0.10.21
+numpy<2
+requests>=2.31
+av<19
+pillow>=10.0
+customtkinter>=5.2.2

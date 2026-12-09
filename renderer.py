@@ -1,0 +1,313 @@
+"""Step 4b: dynamic .ass subtitles + final composition (reframing in reframer.py, personalized covers in cover.py).
+
+Subtitle timing rule: every word timestamp has clip_start subtracted and is filtered to the clip window, using
+the SAME bounds as the video cut (clip_finder.clip_bounds), so captions stay locked after cutting.
+"""
+import bisect
+import json
+import re
+from pathlib import Path
+
+from clip_finder import (
+    clip_bounds,
+    compose_tiktok_caption,
+    load_audio_profile,
+    load_segments,
+    make_tagger,
+    normalize_hashtags,
+    read_clips,
+    refine_with_ollama,
+    refresh_social_copy,
+)
+from cover import generate_cover
+from reframer import layout_zones, render_clip
+
+HEX6 = re.compile(r"[0-9A-Fa-f]{6}")
+HOLD_AFTER_CHUNK = 0.12   # seconds a finished chunk stays on screen
+MIN_STEP = 0.03           # minimum spacing between word starts, so events never overlap (libass would stack them)
+
+
+# ----------------------------------------------------------------------------- small helpers
+def _color(value: str, key: str) -> str:
+    value = str(value).lstrip("#")
+    if not HEX6.fullmatch(value):
+        raise ValueError(f"subtitles.{key} must be a 6-digit BGR hex such as 'FFFFFF', got {value!r}")
+    return value.upper()
+
+
+def ass_time(t: float) -> str:
+    cs = max(0, int(round(t * 100)))
+    return f"{cs // 360000}:{cs // 6000 % 60:02d}:{cs // 100 % 60:02d}.{cs % 100:02d}"
+
+
+def _clean(word: str, upper: bool) -> str:
+    """Strip characters that ASS would interpret as override tags or line breaks."""
+    text = word.replace("\\", "").replace("{", "(").replace("}", ")").replace("\n", " ").strip()
+    return text.upper() if upper else text
+
+
+# ----------------------------------------------------------------------------- words -> chunks
+def clip_words(words: list[dict], starts: list[float], t0: float, t1: float, upper: bool) -> list[dict]:
+    """Words inside [t0, t1] with times relative to the clip start (strictly increasing, never negative)."""
+    out, prev = [], -MIN_STEP
+    for w in words[bisect.bisect_left(starts, t0 - 0.05):bisect.bisect_left(starts, t1)]:
+        if w["end"] <= t0:
+            continue
+        text = _clean(w["word"], upper)
+        if not text:
+            continue
+        start = max(w["start"] - t0, 0.0, prev + MIN_STEP)
+        end = max(min(w["end"], t1) - t0, start + 0.06)
+        out.append({"text": text, "start": start, "end": end})
+        prev = start
+    return out
+
+
+def group_words(words: list[dict], scfg: dict) -> list[list[dict]]:
+    """Chunks of min_words..max_words; break early on sentence punctuation, on commas once min_words is reached,
+    and on pauses longer than pause_break_seconds (single-word chunks like 'NO.' are allowed)."""
+    min_w, max_w = int(scfg.get("min_words", 2)), int(scfg.get("max_words", 4))
+    pause = float(scfg.get("pause_break_seconds", 0.4))
+    chunks, cur = [], []
+    for w in words:
+        if cur and w["start"] - cur[-1]["end"] > pause:
+            chunks.append(cur)
+            cur = []
+        cur.append(w)
+        tail = w["text"].rstrip("\"')]”’")
+        if len(cur) >= max_w or tail.endswith((".", "!", "?", "…")) or (tail.endswith((",", ";", ":")) and len(cur) >= min_w):
+            chunks.append(cur)
+            cur = []
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+# ----------------------------------------------------------------------------- .ass generation
+def _placement(layout: str, cfg: dict) -> tuple[int, int]:
+    """(ASS alignment, MarginV). Split: top-anchored just below the webcam/gameplay seam, so the streamer's face
+    and the gameplay HUD in the lower half are not hidden by a bottom caption. Others: lower-middle safe zone
+    above the TikTok/Reels bottom UI."""
+    scfg = cfg["subtitles"]
+    if layout == "split":
+        top_h, _ = layout_zones(cfg)
+        return 8, top_h + int(scfg.get("split_offset_below_seam", 90))
+    return 2, int(scfg.get("margin_v_default", 560))
+
+
+def build_ass(chunks: list[list[dict]], duration: float, layout: str, cfg: dict) -> str:
+    scfg = cfg["subtitles"]
+    out_w, out_h = cfg["reframe"]["output_width"], cfg["reframe"]["output_height"]
+    base = _color(scfg.get("text_color", "FFFFFF"), "text_color")
+    hl = _color(scfg.get("highlight_color", "00FFFF"), "highlight_color")
+    outline_c = _color(scfg.get("outline_color", "000000"), "outline_color")
+    alignment, margin_v = _placement(layout, cfg)
+    bold = -1 if scfg.get("bold", True) else 0
+
+    header = (
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        f"PlayResX: {out_w}\nPlayResY: {out_h}\n"
+        "WrapStyle: 0\nScaledBorderAndShadow: yes\nYCbCr Matrix: None\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, "
+        "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+        "MarginL, MarginR, MarginV, Encoding\n"
+        f"Style: Default,{scfg.get('font', 'DejaVu Sans')},{int(scfg.get('font_size', 84))},"
+        f"&H00{base},&H00{base},&H00{outline_c},&H80000000,{bold},0,0,0,100,100,0,0,1,"
+        f"{scfg.get('outline', 7)},{scfg.get('shadow', 3)},{alignment},60,60,{margin_v},1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+
+    lines = []
+    for ci, chunk in enumerate(chunks):
+        next_start = chunks[ci + 1][0]["start"] if ci + 1 < len(chunks) else duration
+        texts = [w["text"] for w in chunk]
+        for i, w in enumerate(chunk):
+            start = w["start"]
+            if i + 1 < len(chunk):
+                end = chunk[i + 1]["start"]  # chunk stays on screen; highlight moves to the next word
+            else:
+                end = max(min(w["end"] + HOLD_AFTER_CHUNK, next_start), start + MIN_STEP)
+            parts = [f"{{\\c&H{hl}&}}{t}{{\\c&H{base}&}}" if j == i else t for j, t in enumerate(texts)]
+            pop = r"{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}" if i == 0 else ""  # quick pop-in per chunk
+            lines.append(f"Dialogue: 0,{ass_time(start)},{ass_time(end)},Default,,0,0,0,,{pop}{' '.join(parts)}")
+    return header + "\n".join(lines) + ("\n" if lines else "")
+
+
+def write_ass(path: Path, words: list[dict], starts: list[float], t0: float, t1: float,
+              layout: str, cfg: dict) -> int:
+    """Write the subtitle file for one clip window; returns the number of words it contains."""
+    scfg = cfg["subtitles"]
+    clip_ws = clip_words(words, starts, t0, t1, bool(scfg.get("uppercase", True)))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(build_ass(group_words(clip_ws, scfg), t1 - t0, layout, cfg), encoding="utf-8")
+    return len(clip_ws)
+
+
+# ----------------------------------------------------------------------------- post copy sidecars
+def write_post_files(output: Path, stem: str, clip: dict) -> tuple[Path, Path]:
+    """Write human-readable <stem>.txt and structured <stem>.post.json (title, description, hashtags)."""
+    post_title = str(clip.get("post_title") or clip.get("hook") or clip["title"]).strip()
+    description = str(clip.get("description") or "").strip()
+    hashtags = normalize_hashtags(clip.get("hashtags"), max_tags=12)
+    caption = compose_tiktok_caption({"post_title": post_title, "description": description, "hashtags": hashtags})
+
+    txt_lines = [f"Title: {post_title}"]
+    if description:
+        txt_lines.append(f"\nDescription:\n{description}")
+    if hashtags:
+        txt_lines.append(f"\nHashtags:\n{' '.join(hashtags)}")
+    txt_lines.append(f"\n---\nTikTok Caption:\n{caption}\n")
+
+    txt_path = output / f"{stem}.txt"
+    json_path = output / f"{stem}.post.json"
+    txt_path.write_text("\n".join(txt_lines), encoding="utf-8")
+    payload = {
+        "stem": stem,
+        "title": clip["title"],
+        "hook": clip.get("hook", ""),
+        "post_title": post_title,
+        "description": description,
+        "hashtags": hashtags,
+        "caption": caption,
+    }
+    json_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return txt_path, json_path
+
+
+# ----------------------------------------------------------------------------- batch rendering
+def render_all(workspace: Path, output: Path, cfg: dict, layout: str, split_preset: str | None = None,
+               only: set[int] | None = None, make_covers: bool | None = None,
+               max_clips: int | None = None, lang: str | None = None) -> tuple[list[Path], list[str]]:
+    """Render all (or --only selected) clips into output/ with burned-in .ass subtitles, covers and post copy."""
+    clips_path, words_path = workspace / "clips.json", workspace / "words.json"
+    transcript_path = workspace / "transcript.txt"
+    source = workspace / "source.mp4"
+    for needed, step in (
+        (clips_path, "find"),
+        (words_path, "transcribe"),
+        (transcript_path, "transcribe"),
+        (source, "download"),
+    ):
+        if not needed.exists():
+            raise FileNotFoundError(f"{needed} not found - run the '{step}' step first")
+
+    lang = lang or cfg.get("whisper", {}).get("language", "en")
+    segs = load_segments(transcript_path)
+    raw_saved = json.loads(clips_path.read_text(encoding="utf-8"))
+    needs_ai_copy = isinstance(raw_saved, list) and any(
+        isinstance(it, dict) and not (it.get("post_title") and it.get("description") and it.get("hashtags"))
+        for it in raw_saved
+    )
+    clips = read_clips(clips_path, segs, cfg["clips"],
+                       None if only else max_clips, tcfg=cfg.get("tiktok", {}), lang=lang)
+    words = sorted(json.loads(words_path.read_text(encoding="utf-8")), key=lambda w: w["start"])
+    starts = [w["start"] for w in words]
+    if only:
+        missing = sorted(n for n in only if not 1 <= n <= len(clips))
+        if missing:
+            raise ValueError(f"--only refers to clip(s) {missing}, but clips.json has {len(clips)}")
+
+    want_covers = bool(cfg.get("cover", {}).get("enabled", True)) if make_covers is None else make_covers
+    profile = load_audio_profile(workspace / "audio.wav", cfg.get("auto", {})) if (want_covers or needs_ai_copy) else None
+    ocfg = cfg.get("ollama", {})
+    if needs_ai_copy and ocfg and bool(ocfg.get("auto_social_copy", True)):
+        refine_with_ollama(
+            clips, segs, make_tagger(profile, cfg.get("auto", {})), ocfg,
+            tcfg=cfg.get("tiktok", {}), lang=lang, social_only=True, quiet_unavailable=True,
+        )
+
+    subs_dir = workspace / "subs"
+    output.mkdir(parents=True, exist_ok=True)
+    done: list[Path] = []
+    failed: list[str] = []
+    for i, clip in enumerate(clips, 1):
+        if only and i not in only:
+            continue
+        t0, t1 = clip_bounds(clip, cfg)
+        stem = f"{i:02d}_{clip['title']}"
+        print(f"\n[render] clip {i}/{len(clips)}: {stem}  ({clip['start']} -> {clip['end']}, layout={layout})")
+        try:
+            ass = subs_dir / f"{stem}.ass"
+            n_words = write_ass(ass, words, starts, t0, t1, layout, cfg)
+            if n_words == 0:
+                print("[render] warning: no words fall inside this clip, rendering without visible subtitles")
+            out = output / f"{stem}.mp4"
+            render_clip(source, t0, t1, layout, out, cfg, workspace, ass_path=ass, clip_id=f"{i:02d}",
+                        split_preset=split_preset)
+            if want_covers:
+                try:
+                    generate_cover(source, clip, output, stem, layout, cfg, words, profile=profile,
+                                   split_preset=split_preset, mp4_path=out)
+                except (RuntimeError, OSError, ValueError) as exc:
+                    print(f"[cover] warning: could not generate cover for {stem} ({exc})")
+            write_post_files(output, stem, clip)
+            done.append(out)
+        except (RuntimeError, OSError, ValueError) as exc:
+            print(f"[render] FAILED {stem}: {exc}")
+            failed.append(stem)
+    return done, failed
+
+
+def render_covers(workspace: Path, output: Path, cfg: dict, layout: str, split_preset: str | None = None,
+                  only: set[int] | None = None, max_clips: int | None = None) -> tuple[list[Path], list[str]]:
+    """Generate personalized cover images (and update attached_pic on existing MP4s) without re-encoding video."""
+    clips_path, words_path = workspace / "clips.json", workspace / "words.json"
+    source = workspace / "source.mp4"
+    for needed, step in ((clips_path, "find"), (words_path, "transcribe"), (source, "download")):
+        if not needed.exists():
+            raise FileNotFoundError(f"{needed} not found - run the '{step}' step first")
+
+    clips = read_clips(clips_path, load_segments(workspace / "transcript.txt"), cfg["clips"],
+                       None if only else max_clips)
+    words = sorted(json.loads(words_path.read_text(encoding="utf-8")), key=lambda w: w["start"])
+    if only:
+        missing = sorted(n for n in only if not 1 <= n <= len(clips))
+        if missing:
+            raise ValueError(f"--only refers to clip(s) {missing}, but clips.json has {len(clips)}")
+
+    profile = load_audio_profile(workspace / "audio.wav", cfg.get("auto", {}))
+    output.mkdir(parents=True, exist_ok=True)
+    done: list[Path] = []
+    failed: list[str] = []
+    for i, clip in enumerate(clips, 1):
+        if only and i not in only:
+            continue
+        stem = f"{i:02d}_{clip['title']}"
+        mp4 = output / f"{stem}.mp4"
+        try:
+            cov = generate_cover(source, clip, output, stem, layout, cfg, words, profile=profile,
+                                 split_preset=split_preset, mp4_path=mp4 if mp4.exists() else None)
+            done.append(cov)
+        except (RuntimeError, OSError, ValueError) as exc:
+            print(f"[cover] FAILED {stem}: {exc}")
+            failed.append(stem)
+    return done, failed
+
+
+def render_post_copy(workspace: Path, output: Path, cfg: dict, only: set[int] | None = None,
+                     max_clips: int | None = None, lang: str | None = None,
+                     variant_seed: int = 0) -> list[Path]:
+    """Regenerate distinct, clip-pertinent title, description and hashtags into clips.json and output/*.post.json."""
+    clips = refresh_social_copy(
+        workspace, cfg, only=only, max_clips=max_clips, lang=lang, use_ollama=True, variant_seed=variant_seed
+    )
+    output.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    for i, clip in enumerate(clips, 1):
+        if only and i not in only:
+            continue
+        stem = f"{i:02d}_{clip['title']}"
+        if not (output / f"{stem}.mp4").exists():
+            alt = sorted(output.glob(f"*_{clip['title']}.mp4"))
+            if alt:
+                stem = alt[0].stem
+        _, json_path = write_post_files(output, stem, clip)
+        print(f"\n[render] {stem}")
+        print(f"         Title: {clip['post_title']}")
+        print(f"         Desc:  {clip['description']}")
+        print(f"         Tags:  {' '.join(clip['hashtags'])}")
+        written.append(json_path)
+    return written

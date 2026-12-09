@@ -1,0 +1,217 @@
+{
+  "paths": {
+    "workspace": "workspace",
+    "output": "output"
+  },
+  "whisper": {
+    "_note": "small.en is fast and CPU-friendly. Heavier English options: medium.en, large-v3-turbo.",
+    "model": "small.en",
+    "language": "en",
+    "beam_size": 5,
+    "vad_min_silence_ms": 500
+  },
+  "ollama": {
+    "url": "http://localhost:11434/api/generate",
+    "model": "qwen2.5:7b",
+    "chunk_minutes": 15,
+    "num_ctx": 10240,
+    "temperature": 0.3,
+    "timeout_seconds": 900,
+    "refine_timeout_seconds": 120,
+    "auto_social_copy": true
+  },
+  "clips": {
+    "min_seconds": 25,
+    "max_seconds": 60,
+    "max_clips": 8,
+    "dedupe_overlap_ratio": 0.5,
+    "end_pad_seconds": 0.8,
+    "chunk_overlap_seconds": 45,
+    "per_chunk_min": 3,
+    "per_chunk_max": 6
+  },
+  "auto": {
+    "_note": "Settings of --mode auto / hybrid and of the [LOUD REACTION]-style tags. weights are relative (they get normalised); score_floor/score_ceiling map the raw 0-1 score onto 1-10; min_score only applies once min_clips clips are selected.",
+    "window_seconds": 0.5,
+    "min_scale_db": 2.5,
+    "weights": {
+      "audio": 0.4,
+      "pacing": 0.25,
+      "hook": 0.35
+    },
+    "sentence_gap_seconds": 0.7,
+    "max_gap_seconds": 4.0,
+    "min_gap_seconds": 2.0,
+    "min_clips": 3,
+    "min_score": 3.0,
+    "score_floor": 0.2,
+    "score_ceiling": 0.72,
+    "lead_in_seconds": 0.2,
+    "reaction_tail_max_seconds": 2.0,
+    "reaction_tail_z": 1.2,
+    "tag_loud_z": 2.3,
+    "tag_shout_z": 3.5,
+    "tag_jump_db": 10.0,
+    "extra_hook_phrases": [],
+    "extra_filler_phrases": []
+  },
+  "subtitles": {
+    "_note": "Colors are BGR hex (ASS order): FFFFFF = white, 00FFFF = yellow.",
+    "font": "Montserrat ExtraBold",
+    "bold": true,
+    "font_size": 84,
+    "uppercase": true,
+    "text_color": "FFFFFF",
+    "highlight_color": "00FFFF",
+    "outline_color": "000000",
+    "outline": 7,
+    "shadow": 3,
+    "min_words": 2,
+    "max_words": 4,
+    "pause_break_seconds": 0.4,
+    "margin_v_default": 560,
+    "split_offset_below_seam": 90
+  },
+  "cover": {
+    "_note": "Personalized 1080x1920 clip cover (output/<NN>_<title>.jpg + MP4 attached_pic). Mood palettes adapt automatically to each clip's audio/text energy while keeping text away from faces.",
+    "enabled": true,
+    "attach_to_mp4": true,
+    "format": "jpg",
+    "jpeg_quality": 94,
+    "font": "Montserrat Black",
+    "max_words": 6,
+    "max_lines": 3,
+    "uppercase": true,
+    "censor_profanity": false,
+    "show_mood_badge": false,
+    "candidate_frames": 8
+  },
+  "reframe": {
+    "output_width": 1080,
+    "output_height": 1920,
+    "smart_face": {
+      "deadzone": 0.06,
+      "alpha": 0.08,
+      "scene_cut_jump": 0.3,
+      "hist_cut_threshold": 0.55,
+      "hold_seconds": 1.5,
+      "ease_back_alpha": 0.02,
+      "detect_every_n_frames": 2,
+      "detect_width": 640,
+      "min_confidence": 0.5,
+      "model_selection": 1
+    },
+    "smart_split": {
+      "_note": "Scene-aware split-screen. Keys not listed here (deadzone, alpha, hold_seconds, ...) are inherited from smart_face for the fullscreen tracking. All sizes/positions are fractions of the source frame.",
+      "fallback_layout": "blur_bg",
+      "sample_every_n_frames": 3,
+      "min_shot_seconds": 0.9,
+      "shot_hist_threshold": 0.45,
+      "shot_diff_threshold": 22.0,
+      "fullscreen_face_height": 0.22,
+      "center_zone": [
+        0.38,
+        0.62
+      ],
+      "center_min_face_height": 0.08,
+      "min_face_ratio": 0.25,
+      "min_confidence": 0.45,
+      "corner_region": {
+        "w": 0.38,
+        "h": 0.62
+      },
+      "auto_corner_scan": true,
+      "cam_height_factor": 2.8,
+      "cam_min_height": 0.28,
+      "cam_max_height": 0.55,
+      "headroom": 0.42,
+      "body_half_width": 2.2,
+      "bottom_shift_limit": 1.0
+    },
+    "split": {
+      "_note": "Normalized 0.0-1.0 boxes relative to source width/height. top_ratio = share of the 1080x1920 frame used by the webcam. For 16:9 sources a box with w/h of about 0.79 matches the 1080x768 webcam panel exactly (nothing gets cropped). Use split_preview_source.png's grid to tune 'custom'.",
+      "top_ratio": 0.4,
+      "preset": "cam_bottom_left",
+      "game_region": {
+        "x": 0.0,
+        "y": 0.0,
+        "w": 1.0,
+        "h": 1.0
+      },
+      "presets": {
+        "cam_top_left": {
+          "x": 0.0,
+          "y": 0.0,
+          "w": 0.34,
+          "h": 0.43
+        },
+        "cam_top_right": {
+          "x": 0.66,
+          "y": 0.0,
+          "w": 0.34,
+          "h": 0.43
+        },
+        "cam_bottom_left": {
+          "x": 0.0,
+          "y": 0.57,
+          "w": 0.34,
+          "h": 0.43
+        },
+        "cam_bottom_right": {
+          "x": 0.66,
+          "y": 0.57,
+          "w": 0.34,
+          "h": 0.43
+        },
+        "cam_bottom_left_large": {
+          "x": 0.0,
+          "y": 0.42,
+          "w": 0.46,
+          "h": 0.58
+        },
+        "cam_bottom_right_large": {
+          "x": 0.54,
+          "y": 0.42,
+          "w": 0.46,
+          "h": 0.58
+        },
+        "custom": {
+          "x": 0.0,
+          "y": 0.57,
+          "w": 0.34,
+          "h": 0.43
+        }
+      }
+    }
+  },
+  "encode": {
+    "prefer_nvenc": true,
+    "nvenc_preset": "p4",
+    "nvenc_cq": 23,
+    "x264_preset": "veryfast",
+    "x264_crf": 20,
+    "audio_bitrate": "192k"
+  },
+  "tiktok": {
+    "_note": "TikTok Content Posting API v2 (https://developers.tiktok.com/). Add Login Kit + Content Posting API (scopes: user.info.basic, video.publish, video.upload). OAuth tokens are stored locally in workspace/tiktok_auth.json.",
+    "client_key": "sbawrjp3vbtztfigid",
+    "client_secret": "pXCL0JmqcwKj0by0COS7JG5cgE8MJ5VP",
+    "redirect_uri": "http://127.0.0.1:8765/callback/",
+    "post_mode": "direct",
+    "privacy_level": "PUBLIC_TO_EVERYONE",
+    "auto_fallback_self_only": true,
+    "disable_comment": false,
+    "disable_duet": false,
+    "disable_stitch": false,
+    "publish_interval_minutes": 180,
+    "auto_post_after_render": false,
+    "censor_profanity_in_caption": true,
+    "max_hashtags": 7,
+    "default_hashtags": [
+      "fyp",
+      "viral",
+      "foryou",
+      "clips"
+    ]
+  }
+}

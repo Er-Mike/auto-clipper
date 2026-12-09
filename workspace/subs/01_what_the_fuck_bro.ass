@@ -1,0 +1,162 @@
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+YCbCr Matrix: None
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Montserrat ExtraBold,84,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,7,3,2,60,60,560,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.20,0:00:00.60,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}AS{\c&HFFFFFF&} I GOT TO
+Dialogue: 0,0:00:00.60,0:00:00.74,Default,,0,0,0,,AS {\c&H00FFFF&}I{\c&HFFFFFF&} GOT TO
+Dialogue: 0,0:00:00.74,0:00:00.88,Default,,0,0,0,,AS I {\c&H00FFFF&}GOT{\c&HFFFFFF&} TO
+Dialogue: 0,0:00:00.88,0:00:01.02,Default,,0,0,0,,AS I GOT {\c&H00FFFF&}TO{\c&HFFFFFF&}
+Dialogue: 0,0:00:01.02,0:00:01.14,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}THE{\c&HFFFFFF&} CENTER,
+Dialogue: 0,0:00:01.14,0:00:01.48,Default,,0,0,0,,THE {\c&H00FFFF&}CENTER,{\c&HFFFFFF&}
+Dialogue: 0,0:00:01.84,0:00:01.87,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}IT{\c&HFFFFFF&} DIDN'T FEEL LIKE
+Dialogue: 0,0:00:01.87,0:00:02.12,Default,,0,0,0,,IT {\c&H00FFFF&}DIDN'T{\c&HFFFFFF&} FEEL LIKE
+Dialogue: 0,0:00:02.12,0:00:02.36,Default,,0,0,0,,IT DIDN'T {\c&H00FFFF&}FEEL{\c&HFFFFFF&} LIKE
+Dialogue: 0,0:00:02.36,0:00:02.52,Default,,0,0,0,,IT DIDN'T FEEL {\c&H00FFFF&}LIKE{\c&HFFFFFF&}
+Dialogue: 0,0:00:02.52,0:00:02.56,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}I'M{\c&HFFFFFF&} IN ENGLAND.
+Dialogue: 0,0:00:02.56,0:00:02.59,Default,,0,0,0,,I'M {\c&H00FFFF&}IN{\c&HFFFFFF&} ENGLAND.
+Dialogue: 0,0:00:02.59,0:00:02.62,Default,,0,0,0,,I'M IN {\c&H00FFFF&}ENGLAND.{\c&HFFFFFF&}
+Dialogue: 0,0:00:02.62,0:00:02.65,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}WHAT{\c&HFFFFFF&} THE FUCK,
+Dialogue: 0,0:00:02.65,0:00:02.68,Default,,0,0,0,,WHAT {\c&H00FFFF&}THE{\c&HFFFFFF&} FUCK,
+Dialogue: 0,0:00:02.68,0:00:02.71,Default,,0,0,0,,WHAT THE {\c&H00FFFF&}FUCK,{\c&HFFFFFF&}
+Dialogue: 0,0:00:02.71,0:00:02.78,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}BRO?{\c&HFFFFFF&}
+Dialogue: 0,0:00:02.78,0:00:02.82,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}IT'S{\c&HFFFFFF&} LIKE DRIVE BY
+Dialogue: 0,0:00:02.82,0:00:03.46,Default,,0,0,0,,IT'S {\c&H00FFFF&}LIKE{\c&HFFFFFF&} DRIVE BY
+Dialogue: 0,0:00:03.46,0:00:03.84,Default,,0,0,0,,IT'S LIKE {\c&H00FFFF&}DRIVE{\c&HFFFFFF&} BY
+Dialogue: 0,0:00:03.84,0:00:04.24,Default,,0,0,0,,IT'S LIKE DRIVE {\c&H00FFFF&}BY{\c&HFFFFFF&}
+Dialogue: 0,0:00:04.24,0:00:04.62,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}CAT{\c&HFFFFFF&} CALLING.
+Dialogue: 0,0:00:04.62,0:00:05.26,Default,,0,0,0,,CAT {\c&H00FFFF&}CALLING.{\c&HFFFFFF&}
+Dialogue: 0,0:00:05.74,0:00:05.92,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}WHAT{\c&HFFFFFF&} THE FUCK IS
+Dialogue: 0,0:00:05.92,0:00:06.12,Default,,0,0,0,,WHAT {\c&H00FFFF&}THE{\c&HFFFFFF&} FUCK IS
+Dialogue: 0,0:00:06.12,0:00:06.54,Default,,0,0,0,,WHAT THE {\c&H00FFFF&}FUCK{\c&HFFFFFF&} IS
+Dialogue: 0,0:00:06.54,0:00:06.80,Default,,0,0,0,,WHAT THE FUCK {\c&H00FFFF&}IS{\c&HFFFFFF&}
+Dialogue: 0,0:00:06.80,0:00:07.34,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}THAT,{\c&HFFFFFF&} BRO?
+Dialogue: 0,0:00:07.34,0:00:07.56,Default,,0,0,0,,THAT, {\c&H00FFFF&}BRO?{\c&HFFFFFF&}
+Dialogue: 0,0:00:07.56,0:00:07.62,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}WHAT{\c&HFFFFFF&} THE FUCK,
+Dialogue: 0,0:00:07.62,0:00:07.70,Default,,0,0,0,,WHAT {\c&H00FFFF&}THE{\c&HFFFFFF&} FUCK,
+Dialogue: 0,0:00:07.70,0:00:07.86,Default,,0,0,0,,WHAT THE {\c&H00FFFF&}FUCK,{\c&HFFFFFF&}
+Dialogue: 0,0:00:07.86,0:00:08.08,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}OPEN{\c&HFFFFFF&} THIS DOOR?
+Dialogue: 0,0:00:08.08,0:00:08.40,Default,,0,0,0,,OPEN {\c&H00FFFF&}THIS{\c&HFFFFFF&} DOOR?
+Dialogue: 0,0:00:08.40,0:00:09.02,Default,,0,0,0,,OPEN THIS {\c&H00FFFF&}DOOR?{\c&HFFFFFF&}
+Dialogue: 0,0:00:09.28,0:00:09.42,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}IS{\c&HFFFFFF&} THAT LEGAL?
+Dialogue: 0,0:00:09.42,0:00:09.62,Default,,0,0,0,,IS {\c&H00FFFF&}THAT{\c&HFFFFFF&} LEGAL?
+Dialogue: 0,0:00:09.62,0:00:10.14,Default,,0,0,0,,IS THAT {\c&H00FFFF&}LEGAL?{\c&HFFFFFF&}
+Dialogue: 0,0:00:11.48,0:00:11.62,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}IT{\c&HFFFFFF&} DID NOT FEEL
+Dialogue: 0,0:00:11.62,0:00:11.78,Default,,0,0,0,,IT {\c&H00FFFF&}DID{\c&HFFFFFF&} NOT FEEL
+Dialogue: 0,0:00:11.78,0:00:11.96,Default,,0,0,0,,IT DID {\c&H00FFFF&}NOT{\c&HFFFFFF&} FEEL
+Dialogue: 0,0:00:11.96,0:00:12.18,Default,,0,0,0,,IT DID NOT {\c&H00FFFF&}FEEL{\c&HFFFFFF&}
+Dialogue: 0,0:00:12.18,0:00:12.36,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}LIKE{\c&HFFFFFF&} I'M IN ENGLAND
+Dialogue: 0,0:00:12.36,0:00:12.46,Default,,0,0,0,,LIKE {\c&H00FFFF&}I'M{\c&HFFFFFF&} IN ENGLAND
+Dialogue: 0,0:00:12.46,0:00:12.60,Default,,0,0,0,,LIKE I'M {\c&H00FFFF&}IN{\c&HFFFFFF&} ENGLAND
+Dialogue: 0,0:00:12.60,0:00:12.90,Default,,0,0,0,,LIKE I'M IN {\c&H00FFFF&}ENGLAND{\c&HFFFFFF&}
+Dialogue: 0,0:00:12.90,0:00:13.16,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}BY{\c&HFFFFFF&} ANY MEANS.
+Dialogue: 0,0:00:13.16,0:00:13.38,Default,,0,0,0,,BY {\c&H00FFFF&}ANY{\c&HFFFFFF&} MEANS.
+Dialogue: 0,0:00:13.38,0:00:13.86,Default,,0,0,0,,BY ANY {\c&H00FFFF&}MEANS.{\c&HFFFFFF&}
+Dialogue: 0,0:00:14.10,0:00:14.28,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}IT{\c&HFFFFFF&} FELT LIKE SOME
+Dialogue: 0,0:00:14.28,0:00:14.50,Default,,0,0,0,,IT {\c&H00FFFF&}FELT{\c&HFFFFFF&} LIKE SOME
+Dialogue: 0,0:00:14.50,0:00:14.78,Default,,0,0,0,,IT FELT {\c&H00FFFF&}LIKE{\c&HFFFFFF&} SOME
+Dialogue: 0,0:00:14.78,0:00:15.02,Default,,0,0,0,,IT FELT LIKE {\c&H00FFFF&}SOME{\c&HFFFFFF&}
+Dialogue: 0,0:00:15.02,0:00:15.26,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}SORT{\c&HFFFFFF&} OF A THIRD
+Dialogue: 0,0:00:15.26,0:00:15.44,Default,,0,0,0,,SORT {\c&H00FFFF&}OF{\c&HFFFFFF&} A THIRD
+Dialogue: 0,0:00:15.44,0:00:15.58,Default,,0,0,0,,SORT OF {\c&H00FFFF&}A{\c&HFFFFFF&} THIRD
+Dialogue: 0,0:00:15.58,0:00:15.76,Default,,0,0,0,,SORT OF A {\c&H00FFFF&}THIRD{\c&HFFFFFF&}
+Dialogue: 0,0:00:15.76,0:00:16.00,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}WORLD{\c&HFFFFFF&} COUNTRY.
+Dialogue: 0,0:00:16.00,0:00:16.60,Default,,0,0,0,,WORLD {\c&H00FFFF&}COUNTRY.{\c&HFFFFFF&}
+Dialogue: 0,0:00:16.72,0:00:16.82,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}THERE{\c&HFFFFFF&} WAS RUBBISH EVERYWHERE
+Dialogue: 0,0:00:16.82,0:00:17.02,Default,,0,0,0,,THERE {\c&H00FFFF&}WAS{\c&HFFFFFF&} RUBBISH EVERYWHERE
+Dialogue: 0,0:00:17.02,0:00:17.34,Default,,0,0,0,,THERE WAS {\c&H00FFFF&}RUBBISH{\c&HFFFFFF&} EVERYWHERE
+Dialogue: 0,0:00:17.34,0:00:17.94,Default,,0,0,0,,THERE WAS RUBBISH {\c&H00FFFF&}EVERYWHERE{\c&HFFFFFF&}
+Dialogue: 0,0:00:17.94,0:00:18.50,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}AND{\c&HFFFFFF&} AN ENDLESS AMOUNT
+Dialogue: 0,0:00:18.50,0:00:18.66,Default,,0,0,0,,AND {\c&H00FFFF&}AN{\c&HFFFFFF&} ENDLESS AMOUNT
+Dialogue: 0,0:00:18.66,0:00:19.00,Default,,0,0,0,,AND AN {\c&H00FFFF&}ENDLESS{\c&HFFFFFF&} AMOUNT
+Dialogue: 0,0:00:19.00,0:00:19.40,Default,,0,0,0,,AND AN ENDLESS {\c&H00FFFF&}AMOUNT{\c&HFFFFFF&}
+Dialogue: 0,0:00:19.40,0:00:19.66,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}OF{\c&HFFFFFF&} MEN LOOKING AT
+Dialogue: 0,0:00:19.66,0:00:19.94,Default,,0,0,0,,OF {\c&H00FFFF&}MEN{\c&HFFFFFF&} LOOKING AT
+Dialogue: 0,0:00:19.94,0:00:20.28,Default,,0,0,0,,OF MEN {\c&H00FFFF&}LOOKING{\c&HFFFFFF&} AT
+Dialogue: 0,0:00:20.28,0:00:20.48,Default,,0,0,0,,OF MEN LOOKING {\c&H00FFFF&}AT{\c&HFFFFFF&}
+Dialogue: 0,0:00:20.48,0:00:20.66,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}ME{\c&HFFFFFF&} LIKE I'M FRESH
+Dialogue: 0,0:00:20.66,0:00:20.84,Default,,0,0,0,,ME {\c&H00FFFF&}LIKE{\c&HFFFFFF&} I'M FRESH
+Dialogue: 0,0:00:20.84,0:00:21.04,Default,,0,0,0,,ME LIKE {\c&H00FFFF&}I'M{\c&HFFFFFF&} FRESH
+Dialogue: 0,0:00:21.04,0:00:21.28,Default,,0,0,0,,ME LIKE I'M {\c&H00FFFF&}FRESH{\c&HFFFFFF&}
+Dialogue: 0,0:00:21.28,0:00:21.62,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}MEAT{\c&HFFFFFF&} AND SENDING A
+Dialogue: 0,0:00:21.62,0:00:22.02,Default,,0,0,0,,MEAT {\c&H00FFFF&}AND{\c&HFFFFFF&} SENDING A
+Dialogue: 0,0:00:22.02,0:00:22.32,Default,,0,0,0,,MEAT AND {\c&H00FFFF&}SENDING{\c&HFFFFFF&} A
+Dialogue: 0,0:00:22.32,0:00:22.52,Default,,0,0,0,,MEAT AND SENDING {\c&H00FFFF&}A{\c&HFFFFFF&}
+Dialogue: 0,0:00:22.52,0:00:22.76,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}KID{\c&HFFFFFF&} TO GIVE ME
+Dialogue: 0,0:00:22.76,0:00:23.06,Default,,0,0,0,,KID {\c&H00FFFF&}TO{\c&HFFFFFF&} GIVE ME
+Dialogue: 0,0:00:23.06,0:00:23.26,Default,,0,0,0,,KID TO {\c&H00FFFF&}GIVE{\c&HFFFFFF&} ME
+Dialogue: 0,0:00:23.26,0:00:23.46,Default,,0,0,0,,KID TO GIVE {\c&H00FFFF&}ME{\c&HFFFFFF&}
+Dialogue: 0,0:00:23.46,0:00:23.54,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}A{\c&HFFFFFF&} FLOWER.
+Dialogue: 0,0:00:23.54,0:00:24.02,Default,,0,0,0,,A {\c&H00FFFF&}FLOWER.{\c&HFFFFFF&}
+Dialogue: 0,0:00:24.28,0:00:24.38,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}AT{\c&HFFFFFF&} THIS POINT,
+Dialogue: 0,0:00:24.38,0:00:24.62,Default,,0,0,0,,AT {\c&H00FFFF&}THIS{\c&HFFFFFF&} POINT,
+Dialogue: 0,0:00:24.62,0:00:24.88,Default,,0,0,0,,AT THIS {\c&H00FFFF&}POINT,{\c&HFFFFFF&}
+Dialogue: 0,0:00:24.88,0:00:24.96,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}I{\c&HFFFFFF&} WAS CONSIDERING AN
+Dialogue: 0,0:00:24.96,0:00:25.08,Default,,0,0,0,,I {\c&H00FFFF&}WAS{\c&HFFFFFF&} CONSIDERING AN
+Dialogue: 0,0:00:25.08,0:00:25.52,Default,,0,0,0,,I WAS {\c&H00FFFF&}CONSIDERING{\c&HFFFFFF&} AN
+Dialogue: 0,0:00:25.52,0:00:25.76,Default,,0,0,0,,I WAS CONSIDERING {\c&H00FFFF&}AN{\c&HFFFFFF&}
+Dialogue: 0,0:00:25.76,0:00:26.06,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}APOLOGY{\c&HFFFFFF&} TO BIRMINGHAM.
+Dialogue: 0,0:00:26.06,0:00:26.34,Default,,0,0,0,,APOLOGY {\c&H00FFFF&}TO{\c&HFFFFFF&} BIRMINGHAM.
+Dialogue: 0,0:00:26.34,0:00:26.82,Default,,0,0,0,,APOLOGY TO {\c&H00FFFF&}BIRMINGHAM.{\c&HFFFFFF&}
+Dialogue: 0,0:00:27.14,0:00:27.34,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}SLIGHTLY{\c&HFFFFFF&} LATER,
+Dialogue: 0,0:00:27.34,0:00:27.88,Default,,0,0,0,,SLIGHTLY {\c&H00FFFF&}LATER,{\c&HFFFFFF&}
+Dialogue: 0,0:00:27.88,0:00:28.02,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}IN{\c&HFFFFFF&} THE SAME AREA,
+Dialogue: 0,0:00:28.02,0:00:28.12,Default,,0,0,0,,IN {\c&H00FFFF&}THE{\c&HFFFFFF&} SAME AREA,
+Dialogue: 0,0:00:28.12,0:00:28.30,Default,,0,0,0,,IN THE {\c&H00FFFF&}SAME{\c&HFFFFFF&} AREA,
+Dialogue: 0,0:00:28.30,0:00:28.70,Default,,0,0,0,,IN THE SAME {\c&H00FFFF&}AREA,{\c&HFFFFFF&}
+Dialogue: 0,0:00:28.76,0:00:28.84,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}A{\c&HFFFFFF&} WOMAN APPROACHED ME.
+Dialogue: 0,0:00:28.84,0:00:29.00,Default,,0,0,0,,A {\c&H00FFFF&}WOMAN{\c&HFFFFFF&} APPROACHED ME.
+Dialogue: 0,0:00:29.00,0:00:29.42,Default,,0,0,0,,A WOMAN {\c&H00FFFF&}APPROACHED{\c&HFFFFFF&} ME.
+Dialogue: 0,0:00:29.42,0:00:29.72,Default,,0,0,0,,A WOMAN APPROACHED {\c&H00FFFF&}ME.{\c&HFFFFFF&}
+Dialogue: 0,0:00:29.72,0:00:30.24,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}HI.{\c&HFFFFFF&}
+Dialogue: 0,0:00:30.50,0:00:31.00,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}HELLO.{\c&HFFFFFF&}
+Dialogue: 0,0:00:31.28,0:00:31.72,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}OKAY.{\c&HFFFFFF&}
+Dialogue: 0,0:00:31.94,0:00:32.30,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}YEAH?{\c&HFFFFFF&}
+Dialogue: 0,0:00:32.90,0:00:33.42,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}UH,{\c&HFFFFFF&} MY FRIEND,
+Dialogue: 0,0:00:33.42,0:00:33.62,Default,,0,0,0,,UH, {\c&H00FFFF&}MY{\c&HFFFFFF&} FRIEND,
+Dialogue: 0,0:00:33.62,0:00:34.24,Default,,0,0,0,,UH, MY {\c&H00FFFF&}FRIEND,{\c&HFFFFFF&}
+Dialogue: 0,0:00:34.24,0:00:34.44,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}HE{\c&HFFFFFF&} REALLY LIKES YOU.
+Dialogue: 0,0:00:34.44,0:00:34.64,Default,,0,0,0,,HE {\c&H00FFFF&}REALLY{\c&HFFFFFF&} LIKES YOU.
+Dialogue: 0,0:00:34.64,0:00:34.94,Default,,0,0,0,,HE REALLY {\c&H00FFFF&}LIKES{\c&HFFFFFF&} YOU.
+Dialogue: 0,0:00:34.94,0:00:35.44,Default,,0,0,0,,HE REALLY LIKES {\c&H00FFFF&}YOU.{\c&HFFFFFF&}
+Dialogue: 0,0:00:35.94,0:00:36.44,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}OH.{\c&HFFFFFF&}
+Dialogue: 0,0:00:36.86,0:00:37.56,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}LIKE,{\c&HFFFFFF&} HE REALLY,
+Dialogue: 0,0:00:37.56,0:00:37.66,Default,,0,0,0,,LIKE, {\c&H00FFFF&}HE{\c&HFFFFFF&} REALLY,
+Dialogue: 0,0:00:37.66,0:00:37.84,Default,,0,0,0,,LIKE, HE {\c&H00FFFF&}REALLY,{\c&HFFFFFF&}
+Dialogue: 0,0:00:37.84,0:00:38.04,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}REALLY{\c&HFFFFFF&} LIKES YOU.
+Dialogue: 0,0:00:38.04,0:00:38.36,Default,,0,0,0,,REALLY {\c&H00FFFF&}LIKES{\c&HFFFFFF&} YOU.
+Dialogue: 0,0:00:38.36,0:00:38.86,Default,,0,0,0,,REALLY LIKES {\c&H00FFFF&}YOU.{\c&HFFFFFF&}
+Dialogue: 0,0:00:39.04,0:00:39.07,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}THIS{\c&HFFFFFF&} HAS TO BE
+Dialogue: 0,0:00:39.07,0:00:39.18,Default,,0,0,0,,THIS {\c&H00FFFF&}HAS{\c&HFFFFFF&} TO BE
+Dialogue: 0,0:00:39.18,0:00:39.30,Default,,0,0,0,,THIS HAS {\c&H00FFFF&}TO{\c&HFFFFFF&} BE
+Dialogue: 0,0:00:39.30,0:00:39.50,Default,,0,0,0,,THIS HAS TO {\c&H00FFFF&}BE{\c&HFFFFFF&}
+Dialogue: 0,0:00:39.50,0:00:40.94,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}A{\c&HFFFFFF&} FUCKING SETUP.
+Dialogue: 0,0:00:40.94,0:00:41.62,Default,,0,0,0,,A {\c&H00FFFF&}FUCKING{\c&HFFFFFF&} SETUP.
+Dialogue: 0,0:00:41.62,0:00:42.22,Default,,0,0,0,,A FUCKING {\c&H00FFFF&}SETUP.{\c&HFFFFFF&}
+Dialogue: 0,0:00:42.40,0:00:42.50,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}THERE{\c&HFFFFFF&} IS NO WAY
+Dialogue: 0,0:00:42.50,0:00:42.70,Default,,0,0,0,,THERE {\c&H00FFFF&}IS{\c&HFFFFFF&} NO WAY
+Dialogue: 0,0:00:42.70,0:00:43.12,Default,,0,0,0,,THERE IS {\c&H00FFFF&}NO{\c&HFFFFFF&} WAY
+Dialogue: 0,0:00:43.12,0:00:43.52,Default,,0,0,0,,THERE IS NO {\c&H00FFFF&}WAY{\c&HFFFFFF&}
+Dialogue: 0,0:00:43.52,0:00:43.84,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}A{\c&HFFFFFF&} WOMAN WALKS UP
+Dialogue: 0,0:00:43.84,0:00:44.46,Default,,0,0,0,,A {\c&H00FFFF&}WOMAN{\c&HFFFFFF&} WALKS UP
+Dialogue: 0,0:00:44.46,0:00:45.46,Default,,0,0,0,,A WOMAN {\c&H00FFFF&}WALKS{\c&HFFFFFF&} UP
+Dialogue: 0,0:00:45.46,0:00:45.88,Default,,0,0,0,,A WOMAN WALKS {\c&H00FFFF&}UP{\c&HFFFFFF&}
+Dialogue: 0,0:00:45.88,0:00:46.14,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}TO{\c&HFFFFFF&} ANOTHER WOMAN AND
+Dialogue: 0,0:00:46.14,0:00:46.62,Default,,0,0,0,,TO {\c&H00FFFF&}ANOTHER{\c&HFFFFFF&} WOMAN AND
+Dialogue: 0,0:00:46.62,0:00:47.10,Default,,0,0,0,,TO ANOTHER {\c&H00FFFF&}WOMAN{\c&HFFFFFF&} AND
+Dialogue: 0,0:00:47.10,0:00:47.42,Default,,0,0,0,,TO ANOTHER WOMAN {\c&H00FFFF&}AND{\c&HFFFFFF&}
+Dialogue: 0,0:00:47.42,0:00:47.86,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}SAYS,{\c&HFFFFFF&} MY FRIEND REALLY
+Dialogue: 0,0:00:47.86,0:00:47.90,Default,,0,0,0,,SAYS, {\c&H00FFFF&}MY{\c&HFFFFFF&} FRIEND REALLY
+Dialogue: 0,0:00:47.90,0:00:48.20,Default,,0,0,0,,SAYS, MY {\c&H00FFFF&}FRIEND{\c&HFFFFFF&} REALLY
+Dialogue: 0,0:00:48.20,0:00:48.48,Default,,0,0,0,,SAYS, MY FRIEND {\c&H00FFFF&}REALLY{\c&HFFFFFF&}
+Dialogue: 0,0:00:48.48,0:00:48.82,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}LIKES{\c&HFFFFFF&} YOU.
+Dialogue: 0,0:00:48.82,0:00:49.12,Default,,0,0,0,,LIKES {\c&H00FFFF&}YOU.{\c&HFFFFFF&}

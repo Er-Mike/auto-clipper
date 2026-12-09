@@ -1,0 +1,155 @@
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+YCbCr Matrix: None
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Montserrat ExtraBold,84,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,7,3,2,60,60,560,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.20,0:00:00.38,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}WHAT{\c&HFFFFFF&} THE HELL WAS
+Dialogue: 0,0:00:00.38,0:00:00.44,Default,,0,0,0,,WHAT {\c&H00FFFF&}THE{\c&HFFFFFF&} HELL WAS
+Dialogue: 0,0:00:00.44,0:00:00.60,Default,,0,0,0,,WHAT THE {\c&H00FFFF&}HELL{\c&HFFFFFF&} WAS
+Dialogue: 0,0:00:00.60,0:00:00.80,Default,,0,0,0,,WHAT THE HELL {\c&H00FFFF&}WAS{\c&HFFFFFF&}
+Dialogue: 0,0:00:00.80,0:00:01.00,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}THIS{\c&HFFFFFF&} LAUGH BRO?
+Dialogue: 0,0:00:01.00,0:00:01.48,Default,,0,0,0,,THIS {\c&H00FFFF&}LAUGH{\c&HFFFFFF&} BRO?
+Dialogue: 0,0:00:01.48,0:00:01.98,Default,,0,0,0,,THIS LAUGH {\c&H00FFFF&}BRO?{\c&HFFFFFF&}
+Dialogue: 0,0:00:03.70,0:00:04.08,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}OKAY,{\c&HFFFFFF&} SO,
+Dialogue: 0,0:00:04.08,0:00:04.58,Default,,0,0,0,,OKAY, {\c&H00FFFF&}SO,{\c&HFFFFFF&}
+Dialogue: 0,0:00:04.92,0:00:05.68,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}UM,{\c&HFFFFFF&} AS A COMMUNITY...
+Dialogue: 0,0:00:05.68,0:00:05.94,Default,,0,0,0,,UM, {\c&H00FFFF&}AS{\c&HFFFFFF&} A COMMUNITY...
+Dialogue: 0,0:00:05.94,0:00:06.10,Default,,0,0,0,,UM, AS {\c&H00FFFF&}A{\c&HFFFFFF&} COMMUNITY...
+Dialogue: 0,0:00:06.10,0:00:07.28,Default,,0,0,0,,UM, AS A {\c&H00FFFF&}COMMUNITY...{\c&HFFFFFF&}
+Dialogue: 0,0:00:07.28,0:00:07.52,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}YOU{\c&HFFFFFF&} ALREADY KNOW SHE'S
+Dialogue: 0,0:00:07.52,0:00:07.88,Default,,0,0,0,,YOU {\c&H00FFFF&}ALREADY{\c&HFFFFFF&} KNOW SHE'S
+Dialogue: 0,0:00:07.88,0:00:08.16,Default,,0,0,0,,YOU ALREADY {\c&H00FFFF&}KNOW{\c&HFFFFFF&} SHE'S
+Dialogue: 0,0:00:08.16,0:00:08.60,Default,,0,0,0,,YOU ALREADY KNOW {\c&H00FFFF&}SHE'S{\c&HFFFFFF&}
+Dialogue: 0,0:00:08.60,0:00:08.78,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}GONNA{\c&HFFFFFF&} HAVE THE MOST
+Dialogue: 0,0:00:08.78,0:00:09.02,Default,,0,0,0,,GONNA {\c&H00FFFF&}HAVE{\c&HFFFFFF&} THE MOST
+Dialogue: 0,0:00:09.02,0:00:09.18,Default,,0,0,0,,GONNA HAVE {\c&H00FFFF&}THE{\c&HFFFFFF&} MOST
+Dialogue: 0,0:00:09.18,0:00:09.50,Default,,0,0,0,,GONNA HAVE THE {\c&H00FFFF&}MOST{\c&HFFFFFF&}
+Dialogue: 0,0:00:09.50,0:00:10.00,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}BULLSHIT{\c&HFFFFFF&} OPINION WHEN HER
+Dialogue: 0,0:00:10.00,0:00:10.40,Default,,0,0,0,,BULLSHIT {\c&H00FFFF&}OPINION{\c&HFFFFFF&} WHEN HER
+Dialogue: 0,0:00:10.40,0:00:10.68,Default,,0,0,0,,BULLSHIT OPINION {\c&H00FFFF&}WHEN{\c&HFFFFFF&} HER
+Dialogue: 0,0:00:10.68,0:00:10.92,Default,,0,0,0,,BULLSHIT OPINION WHEN {\c&H00FFFF&}HER{\c&HFFFFFF&}
+Dialogue: 0,0:00:10.92,0:00:11.36,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}TIKTOK{\c&HFFFFFF&} BEGINS WITH...
+Dialogue: 0,0:00:11.36,0:00:11.72,Default,,0,0,0,,TIKTOK {\c&H00FFFF&}BEGINS{\c&HFFFFFF&} WITH...
+Dialogue: 0,0:00:11.72,0:00:12.42,Default,,0,0,0,,TIKTOK BEGINS {\c&H00FFFF&}WITH...{\c&HFFFFFF&}
+Dialogue: 0,0:00:12.42,0:00:12.48,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}OKAY,{\c&HFFFFFF&} SO,
+Dialogue: 0,0:00:12.48,0:00:12.92,Default,,0,0,0,,OKAY, {\c&H00FFFF&}SO,{\c&HFFFFFF&}
+Dialogue: 0,0:00:13.14,0:00:13.34,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}UM,{\c&HFFFFFF&} AS A COMMUNITY...
+Dialogue: 0,0:00:13.34,0:00:13.52,Default,,0,0,0,,UM, {\c&H00FFFF&}AS{\c&HFFFFFF&} A COMMUNITY...
+Dialogue: 0,0:00:13.52,0:00:13.66,Default,,0,0,0,,UM, AS {\c&H00FFFF&}A{\c&HFFFFFF&} COMMUNITY...
+Dialogue: 0,0:00:13.66,0:00:14.34,Default,,0,0,0,,UM, AS A {\c&H00FFFF&}COMMUNITY...{\c&HFFFFFF&}
+Dialogue: 0,0:00:14.34,0:00:14.44,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}WE{\c&HFFFFFF&} ARE NO LONGER
+Dialogue: 0,0:00:14.44,0:00:14.56,Default,,0,0,0,,WE {\c&H00FFFF&}ARE{\c&HFFFFFF&} NO LONGER
+Dialogue: 0,0:00:14.56,0:00:14.70,Default,,0,0,0,,WE ARE {\c&H00FFFF&}NO{\c&HFFFFFF&} LONGER
+Dialogue: 0,0:00:14.70,0:00:14.92,Default,,0,0,0,,WE ARE NO {\c&H00FFFF&}LONGER{\c&HFFFFFF&}
+Dialogue: 0,0:00:14.92,0:00:15.30,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}POSTING{\c&HFFFFFF&} BEFORE AND AFTER
+Dialogue: 0,0:00:15.30,0:00:15.54,Default,,0,0,0,,POSTING {\c&H00FFFF&}BEFORE{\c&HFFFFFF&} AND AFTER
+Dialogue: 0,0:00:15.54,0:00:15.66,Default,,0,0,0,,POSTING BEFORE {\c&H00FFFF&}AND{\c&HFFFFFF&} AFTER
+Dialogue: 0,0:00:15.66,0:00:15.80,Default,,0,0,0,,POSTING BEFORE AND {\c&H00FFFF&}AFTER{\c&HFFFFFF&}
+Dialogue: 0,0:00:15.80,0:00:16.30,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}PHOTOS,{\c&HFFFFFF&} EVERYBODY KNOWS THAT,
+Dialogue: 0,0:00:16.30,0:00:16.48,Default,,0,0,0,,PHOTOS, {\c&H00FFFF&}EVERYBODY{\c&HFFFFFF&} KNOWS THAT,
+Dialogue: 0,0:00:16.48,0:00:16.78,Default,,0,0,0,,PHOTOS, EVERYBODY {\c&H00FFFF&}KNOWS{\c&HFFFFFF&} THAT,
+Dialogue: 0,0:00:16.78,0:00:17.04,Default,,0,0,0,,PHOTOS, EVERYBODY KNOWS {\c&H00FFFF&}THAT,{\c&HFFFFFF&}
+Dialogue: 0,0:00:17.04,0:00:17.32,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}RIGHT?{\c&HFFFFFF&}
+Dialogue: 0,0:00:17.40,0:00:17.50,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}AND{\c&HFFFFFF&} IF YOU HAVE,
+Dialogue: 0,0:00:17.50,0:00:17.64,Default,,0,0,0,,AND {\c&H00FFFF&}IF{\c&HFFFFFF&} YOU HAVE,
+Dialogue: 0,0:00:17.64,0:00:17.76,Default,,0,0,0,,AND IF {\c&H00FFFF&}YOU{\c&HFFFFFF&} HAVE,
+Dialogue: 0,0:00:17.76,0:00:18.06,Default,,0,0,0,,AND IF YOU {\c&H00FFFF&}HAVE,{\c&HFFFFFF&}
+Dialogue: 0,0:00:18.06,0:00:18.18,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}THAT'S{\c&HFFFFFF&} OKAY,
+Dialogue: 0,0:00:18.18,0:00:18.44,Default,,0,0,0,,THAT'S {\c&H00FFFF&}OKAY,{\c&HFFFFFF&}
+Dialogue: 0,0:00:18.44,0:00:18.52,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}I'M{\c&HFFFFFF&} NOT HERE TO
+Dialogue: 0,0:00:18.52,0:00:18.64,Default,,0,0,0,,I'M {\c&H00FFFF&}NOT{\c&HFFFFFF&} HERE TO
+Dialogue: 0,0:00:18.64,0:00:18.78,Default,,0,0,0,,I'M NOT {\c&H00FFFF&}HERE{\c&HFFFFFF&} TO
+Dialogue: 0,0:00:18.78,0:00:18.92,Default,,0,0,0,,I'M NOT HERE {\c&H00FFFF&}TO{\c&HFFFFFF&}
+Dialogue: 0,0:00:18.92,0:00:19.10,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}SHAME{\c&HFFFFFF&} YOU,
+Dialogue: 0,0:00:19.10,0:00:19.30,Default,,0,0,0,,SHAME {\c&H00FFFF&}YOU,{\c&HFFFFFF&}
+Dialogue: 0,0:00:19.30,0:00:19.38,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}BUT{\c&HFFFFFF&} I AM HERE
+Dialogue: 0,0:00:19.38,0:00:19.50,Default,,0,0,0,,BUT {\c&H00FFFF&}I{\c&HFFFFFF&} AM HERE
+Dialogue: 0,0:00:19.50,0:00:19.62,Default,,0,0,0,,BUT I {\c&H00FFFF&}AM{\c&HFFFFFF&} HERE
+Dialogue: 0,0:00:19.62,0:00:19.76,Default,,0,0,0,,BUT I AM {\c&H00FFFF&}HERE{\c&HFFFFFF&}
+Dialogue: 0,0:00:19.76,0:00:19.86,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}TO{\c&HFFFFFF&} HELP EDUCATE YOU.
+Dialogue: 0,0:00:19.86,0:00:20.00,Default,,0,0,0,,TO {\c&H00FFFF&}HELP{\c&HFFFFFF&} EDUCATE YOU.
+Dialogue: 0,0:00:20.00,0:00:20.36,Default,,0,0,0,,TO HELP {\c&H00FFFF&}EDUCATE{\c&HFFFFFF&} YOU.
+Dialogue: 0,0:00:20.36,0:00:20.70,Default,,0,0,0,,TO HELP EDUCATE {\c&H00FFFF&}YOU.{\c&HFFFFFF&}
+Dialogue: 0,0:00:20.74,0:00:20.94,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}BEFORE{\c&HFFFFFF&} AND AFTER PHOTOS,
+Dialogue: 0,0:00:20.94,0:00:21.08,Default,,0,0,0,,BEFORE {\c&H00FFFF&}AND{\c&HFFFFFF&} AFTER PHOTOS,
+Dialogue: 0,0:00:21.08,0:00:21.36,Default,,0,0,0,,BEFORE AND {\c&H00FFFF&}AFTER{\c&HFFFFFF&} PHOTOS,
+Dialogue: 0,0:00:21.36,0:00:21.86,Default,,0,0,0,,BEFORE AND AFTER {\c&H00FFFF&}PHOTOS,{\c&HFFFFFF&}
+Dialogue: 0,0:00:22.04,0:00:22.24,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}ESPECIALLY{\c&HFFFFFF&} ON A WEIGHT
+Dialogue: 0,0:00:22.24,0:00:22.50,Default,,0,0,0,,ESPECIALLY {\c&H00FFFF&}ON{\c&HFFFFFF&} A WEIGHT
+Dialogue: 0,0:00:22.50,0:00:22.56,Default,,0,0,0,,ESPECIALLY ON {\c&H00FFFF&}A{\c&HFFFFFF&} WEIGHT
+Dialogue: 0,0:00:22.56,0:00:22.64,Default,,0,0,0,,ESPECIALLY ON A {\c&H00FFFF&}WEIGHT{\c&HFFFFFF&}
+Dialogue: 0,0:00:22.64,0:00:22.82,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}LOSS{\c&HFFFFFF&} JOURNEY,
+Dialogue: 0,0:00:22.82,0:00:23.20,Default,,0,0,0,,LOSS {\c&H00FFFF&}JOURNEY,{\c&HFFFFFF&}
+Dialogue: 0,0:00:23.22,0:00:23.36,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}ARE{\c&HFFFFFF&} INCREDIBLY PROBLEMATIC FOR
+Dialogue: 0,0:00:23.36,0:00:24.10,Default,,0,0,0,,ARE {\c&H00FFFF&}INCREDIBLY{\c&HFFFFFF&} PROBLEMATIC FOR
+Dialogue: 0,0:00:24.10,0:00:24.72,Default,,0,0,0,,ARE INCREDIBLY {\c&H00FFFF&}PROBLEMATIC{\c&HFFFFFF&} FOR
+Dialogue: 0,0:00:24.72,0:00:25.12,Default,,0,0,0,,ARE INCREDIBLY PROBLEMATIC {\c&H00FFFF&}FOR{\c&HFFFFFF&}
+Dialogue: 0,0:00:25.12,0:00:25.22,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}THE{\c&HFFFFFF&} REST OF THE
+Dialogue: 0,0:00:25.22,0:00:25.36,Default,,0,0,0,,THE {\c&H00FFFF&}REST{\c&HFFFFFF&} OF THE
+Dialogue: 0,0:00:25.36,0:00:25.54,Default,,0,0,0,,THE REST {\c&H00FFFF&}OF{\c&HFFFFFF&} THE
+Dialogue: 0,0:00:25.54,0:00:25.64,Default,,0,0,0,,THE REST OF {\c&H00FFFF&}THE{\c&HFFFFFF&}
+Dialogue: 0,0:00:25.64,0:00:26.10,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}COMMUNITY.{\c&HFFFFFF&}
+Dialogue: 0,0:00:26.94,0:00:27.34,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}YOU{\c&HFFFFFF&} ARE SIMPLY STATING
+Dialogue: 0,0:00:27.34,0:00:27.48,Default,,0,0,0,,YOU {\c&H00FFFF&}ARE{\c&HFFFFFF&} SIMPLY STATING
+Dialogue: 0,0:00:27.48,0:00:27.74,Default,,0,0,0,,YOU ARE {\c&H00FFFF&}SIMPLY{\c&HFFFFFF&} STATING
+Dialogue: 0,0:00:27.74,0:00:28.12,Default,,0,0,0,,YOU ARE SIMPLY {\c&H00FFFF&}STATING{\c&HFFFFFF&}
+Dialogue: 0,0:00:28.12,0:00:28.36,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}THAT{\c&HFFFFFF&} THE BEFORE PHOTO,
+Dialogue: 0,0:00:28.36,0:00:28.52,Default,,0,0,0,,THAT {\c&H00FFFF&}THE{\c&HFFFFFF&} BEFORE PHOTO,
+Dialogue: 0,0:00:28.52,0:00:28.88,Default,,0,0,0,,THAT THE {\c&H00FFFF&}BEFORE{\c&HFFFFFF&} PHOTO,
+Dialogue: 0,0:00:28.88,0:00:29.32,Default,,0,0,0,,THAT THE BEFORE {\c&H00FFFF&}PHOTO,{\c&HFFFFFF&}
+Dialogue: 0,0:00:29.38,0:00:29.42,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}THE{\c&HFFFFFF&} FAT BODY THAT
+Dialogue: 0,0:00:29.42,0:00:29.60,Default,,0,0,0,,THE {\c&H00FFFF&}FAT{\c&HFFFFFF&} BODY THAT
+Dialogue: 0,0:00:29.60,0:00:29.82,Default,,0,0,0,,THE FAT {\c&H00FFFF&}BODY{\c&HFFFFFF&} THAT
+Dialogue: 0,0:00:29.82,0:00:29.98,Default,,0,0,0,,THE FAT BODY {\c&H00FFFF&}THAT{\c&HFFFFFF&}
+Dialogue: 0,0:00:29.98,0:00:30.12,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}YOU{\c&HFFFFFF&} LIVED IN BEFORE,
+Dialogue: 0,0:00:30.12,0:00:30.26,Default,,0,0,0,,YOU {\c&H00FFFF&}LIVED{\c&HFFFFFF&} IN BEFORE,
+Dialogue: 0,0:00:30.26,0:00:30.40,Default,,0,0,0,,YOU LIVED {\c&H00FFFF&}IN{\c&HFFFFFF&} BEFORE,
+Dialogue: 0,0:00:30.40,0:00:30.84,Default,,0,0,0,,YOU LIVED IN {\c&H00FFFF&}BEFORE,{\c&HFFFFFF&}
+Dialogue: 0,0:00:30.84,0:00:31.14,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}IS{\c&HFFFFFF&} NOT GOOD.
+Dialogue: 0,0:00:31.14,0:00:31.56,Default,,0,0,0,,IS {\c&H00FFFF&}NOT{\c&HFFFFFF&} GOOD.
+Dialogue: 0,0:00:31.56,0:00:32.08,Default,,0,0,0,,IS NOT {\c&H00FFFF&}GOOD.{\c&HFFFFFF&}
+Dialogue: 0,0:00:32.52,0:00:32.58,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}AND{\c&HFFFFFF&} THAT THE THIN
+Dialogue: 0,0:00:32.58,0:00:32.72,Default,,0,0,0,,AND {\c&H00FFFF&}THAT{\c&HFFFFFF&} THE THIN
+Dialogue: 0,0:00:32.72,0:00:32.88,Default,,0,0,0,,AND THAT {\c&H00FFFF&}THE{\c&HFFFFFF&} THIN
+Dialogue: 0,0:00:32.88,0:00:33.12,Default,,0,0,0,,AND THAT THE {\c&H00FFFF&}THIN{\c&HFFFFFF&}
+Dialogue: 0,0:00:33.12,0:00:33.34,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}BODY{\c&HFFFFFF&} THAT YOU HAVE
+Dialogue: 0,0:00:33.34,0:00:33.54,Default,,0,0,0,,BODY {\c&H00FFFF&}THAT{\c&HFFFFFF&} YOU HAVE
+Dialogue: 0,0:00:33.54,0:00:33.64,Default,,0,0,0,,BODY THAT {\c&H00FFFF&}YOU{\c&HFFFFFF&} HAVE
+Dialogue: 0,0:00:33.64,0:00:33.88,Default,,0,0,0,,BODY THAT YOU {\c&H00FFFF&}HAVE{\c&HFFFFFF&}
+Dialogue: 0,0:00:33.88,0:00:34.34,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}AFTER{\c&HFFFFFF&} IS GOOD.
+Dialogue: 0,0:00:34.34,0:00:34.90,Default,,0,0,0,,AFTER {\c&H00FFFF&}IS{\c&HFFFFFF&} GOOD.
+Dialogue: 0,0:00:34.90,0:00:35.40,Default,,0,0,0,,AFTER IS {\c&H00FFFF&}GOOD.{\c&HFFFFFF&}
+Dialogue: 0,0:00:35.46,0:00:35.54,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}THE{\c&HFFFFFF&} FAT BODY IS
+Dialogue: 0,0:00:35.54,0:00:35.72,Default,,0,0,0,,THE {\c&H00FFFF&}FAT{\c&HFFFFFF&} BODY IS
+Dialogue: 0,0:00:35.72,0:00:35.98,Default,,0,0,0,,THE FAT {\c&H00FFFF&}BODY{\c&HFFFFFF&} IS
+Dialogue: 0,0:00:35.98,0:00:36.10,Default,,0,0,0,,THE FAT BODY {\c&H00FFFF&}IS{\c&HFFFFFF&}
+Dialogue: 0,0:00:36.10,0:00:36.24,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}NOT{\c&HFFFFFF&} WORTHY,
+Dialogue: 0,0:00:36.24,0:00:36.56,Default,,0,0,0,,NOT {\c&H00FFFF&}WORTHY,{\c&HFFFFFF&}
+Dialogue: 0,0:00:36.58,0:00:36.66,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}BUT{\c&HFFFFFF&} THE THIN BODY
+Dialogue: 0,0:00:36.66,0:00:36.82,Default,,0,0,0,,BUT {\c&H00FFFF&}THE{\c&HFFFFFF&} THIN BODY
+Dialogue: 0,0:00:36.82,0:00:36.96,Default,,0,0,0,,BUT THE {\c&H00FFFF&}THIN{\c&HFFFFFF&} BODY
+Dialogue: 0,0:00:36.96,0:00:37.20,Default,,0,0,0,,BUT THE THIN {\c&H00FFFF&}BODY{\c&HFFFFFF&}
+Dialogue: 0,0:00:37.20,0:00:37.74,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}IS.{\c&HFFFFFF&}
+Dialogue: 0,0:00:37.98,0:00:38.22,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}WHY{\c&HFFFFFF&} ARE YOU ALWAYS
+Dialogue: 0,0:00:38.22,0:00:38.42,Default,,0,0,0,,WHY {\c&H00FFFF&}ARE{\c&HFFFFFF&} YOU ALWAYS
+Dialogue: 0,0:00:38.42,0:00:38.46,Default,,0,0,0,,WHY ARE {\c&H00FFFF&}YOU{\c&HFFFFFF&} ALWAYS
+Dialogue: 0,0:00:38.46,0:00:38.74,Default,,0,0,0,,WHY ARE YOU {\c&H00FFFF&}ALWAYS{\c&HFFFFFF&}
+Dialogue: 0,0:00:38.74,0:00:39.54,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}WORTHY,{\c&HFFFFFF&} BRO?
+Dialogue: 0,0:00:39.54,0:00:39.68,Default,,0,0,0,,WORTHY, {\c&H00FFFF&}BRO?{\c&HFFFFFF&}
+Dialogue: 0,0:00:39.68,0:00:39.86,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}WHY{\c&HFFFFFF&} DO THEY ALWAYS
+Dialogue: 0,0:00:39.86,0:00:40.00,Default,,0,0,0,,WHY {\c&H00FFFF&}DO{\c&HFFFFFF&} THEY ALWAYS
+Dialogue: 0,0:00:40.00,0:00:40.12,Default,,0,0,0,,WHY DO {\c&H00FFFF&}THEY{\c&HFFFFFF&} ALWAYS
+Dialogue: 0,0:00:40.12,0:00:40.38,Default,,0,0,0,,WHY DO THEY {\c&H00FFFF&}ALWAYS{\c&HFFFFFF&}
+Dialogue: 0,0:00:40.38,0:00:40.60,Default,,0,0,0,,{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}{\c&H00FFFF&}HAVE{\c&HFFFFFF&} TO PULL THIS?
+Dialogue: 0,0:00:40.60,0:00:40.76,Default,,0,0,0,,HAVE {\c&H00FFFF&}TO{\c&HFFFFFF&} PULL THIS?
+Dialogue: 0,0:00:40.76,0:00:40.98,Default,,0,0,0,,HAVE TO {\c&H00FFFF&}PULL{\c&HFFFFFF&} THIS?
+Dialogue: 0,0:00:40.98,0:00:41.32,Default,,0,0,0,,HAVE TO PULL {\c&H00FFFF&}THIS?{\c&HFFFFFF&}
