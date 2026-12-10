@@ -10,8 +10,10 @@ Supports:
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+import fcntl
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -21,6 +23,7 @@ import re
 import secrets
 import subprocess
 import time
+from typing import Callable, Iterator
 from urllib.parse import parse_qs, urlencode, urlparse
 import webbrowser
 
@@ -50,6 +53,9 @@ POST_MODES = ("direct", "inbox")
 
 AUTH_FILENAME = "tiktok_auth.json"
 QUEUE_FILENAME = "tiktok_queue.json"
+QUEUE_LOCK_FILENAME = ".queue.lock"
+TERMINAL_PUBLISHED_STATUSES = ("PUBLISH_COMPLETE", "SEND_TO_USER_INBOX")
+ACTIVE_QUEUE_STATUSES = ("pending", "uploading")
 
 # Token/queue files are always anchored to the project folder, never to the current working directory, so the
 # GUI (.desktop launcher) and the terminal CLI always read and write the exact same files.
@@ -93,6 +99,7 @@ class PostItem:
     description: str
     hashtags: list[str]
     caption: str
+    source_batch_dir: str = ""
 
 
 # ----------------------------------------------------------------------------- interval helpers
@@ -756,7 +763,38 @@ def publish_single_video(
 
 
 # ----------------------------------------------------------------------------- post item collection & queue
-def _post_item_from_mp4(index: int, mp4: Path, output: Path, tcfg: dict, lang: str) -> PostItem:
+def _infer_source_batch_dir(workspace: Path, mp4_path: Path) -> str:
+    """Resolve workspace/batch/<video_id> for a batch-prefixed MP4 when available."""
+    m = re.match(r"^(v\d+_[a-zA-Z0-9]+)_", mp4_path.stem)
+    if not m:
+        return ""
+    want_prefix = m.group(1)
+    batch_root = _resolve_workspace(workspace) / "batch"
+    if not batch_root.is_dir():
+        return ""
+    for bdir in batch_root.iterdir():
+        if not bdir.is_dir():
+            continue
+        meta_file = bdir / ".batch_meta.json"
+        if meta_file.exists():
+            try:
+                bmeta = json.loads(meta_file.read_text(encoding="utf-8"))
+                if str(bmeta.get("stem_prefix") or "").strip("_") == want_prefix:
+                    return str(bdir.resolve())
+            except (OSError, ValueError):
+                pass
+    return ""
+
+
+def _post_item_from_mp4(
+    index: int,
+    mp4: Path,
+    output: Path,
+    tcfg: dict,
+    lang: str,
+    *,
+    source_batch_dir: str = "",
+) -> PostItem:
     stem = mp4.stem
     raw_title = re.sub(r"^(?:v\d+_[a-zA-Z0-9_-]+_)?\d+_", "", stem)
     clip: dict = {"title": raw_title, "hook": raw_title.replace("_", " ")}
@@ -777,6 +815,7 @@ def _post_item_from_mp4(index: int, mp4: Path, output: Path, tcfg: dict, lang: s
         description=clip["description"],
         hashtags=clip["hashtags"],
         caption=compose_tiktok_caption(clip),
+        source_batch_dir=source_batch_dir,
     )
 
 
@@ -835,6 +874,7 @@ def _collect_workspace_items(
             write_post_files(output, stem, clip)
 
         caption = compose_tiktok_caption(clip)
+        batch_dir_str = str(video_ws.resolve()) if video_ws.resolve().parent.name == "batch" else ""
         items.append(
             PostItem(
                 index=i,
@@ -844,6 +884,7 @@ def _collect_workspace_items(
                 description=clip["description"],
                 hashtags=clip["hashtags"],
                 caption=caption,
+                source_batch_dir=batch_dir_str,
             )
         )
     return items
@@ -875,10 +916,12 @@ def collect_post_items(
             if require_mp4 and not mp4.exists():
                 print(f"[tiktok] skipping {mp4.name} (file not found in {output}/ — render it first)")
                 continue
-            items.append(_post_item_from_mp4(len(items) + 1, mp4, output, tcfg, lang))
+            b_dir = _infer_source_batch_dir(workspace, mp4)
+            items.append(_post_item_from_mp4(len(items) + 1, mp4, output, tcfg, lang, source_batch_dir=b_dir))
     elif batch_sources is not None:
         for video_ws, prefix in batch_sources:
             clean_prefix = prefix.strip().strip("_")
+            b_dir = str(video_ws.resolve()) if video_ws.resolve().parent.name == "batch" else ""
             if (video_ws / "clips.json").exists() and (video_ws / "transcript.txt").exists():
                 sub_items = _collect_workspace_items(
                     video_ws,
@@ -898,7 +941,7 @@ def collect_post_items(
                 for i, mp4 in enumerate(mp4_files, 1):
                     if only and i not in only:
                         continue
-                    items.append(_post_item_from_mp4(i, mp4, output, tcfg, lang))
+                    items.append(_post_item_from_mp4(i, mp4, output, tcfg, lang, source_batch_dir=b_dir))
         for seq_idx, it in enumerate(items, 1):
             it.index = seq_idx
     elif (workspace / "clips.json").exists() and (workspace / "transcript.txt").exists():
@@ -920,37 +963,357 @@ def collect_post_items(
         for i, mp4 in enumerate(mp4_files, 1):
             if only and i not in only:
                 continue
-            items.append(_post_item_from_mp4(len(items) + 1, mp4, output, tcfg, lang))
+            b_dir = _infer_source_batch_dir(workspace, mp4)
+            items.append(_post_item_from_mp4(len(items) + 1, mp4, output, tcfg, lang, source_batch_dir=b_dir))
 
     if not items:
         raise RuntimeError(f"No rendered .mp4 clips found in {output}/ to publish (run the 'render' step first).")
     return items
 
 
-def _load_queue(workspace: Path) -> dict:
+def queue_lock_path(workspace: Path) -> Path:
+    return _resolve_workspace(workspace) / QUEUE_LOCK_FILENAME
+
+
+@contextmanager
+def queue_lock(workspace: Path, *, blocking: bool = True) -> Iterator[None]:
+    """Exclusive file lock (workspace/.queue.lock) protecting concurrent queue reads/writes."""
+    lock_file = queue_lock_path(workspace)
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    fh = lock_file.open("a+", encoding="utf-8")
+    flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        fcntl.flock(fh.fileno(), flags)
+        yield
+    finally:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        fh.close()
+
+
+def _normalize_schedule_entry(
+    raw: dict,
+    *,
+    output: Path | None = None,
+    default_mode: str = "direct",
+    default_privacy: str = "PUBLIC_TO_EVERYONE",
+) -> dict:
+    """Upgrade legacy schedule entries to the full persistent queue schema while preserving all existing fields."""
+    entry = dict(raw)
+    file_name = str(entry.get("file") or "")
+    mp4_str = str(entry.get("mp4_path") or "")
+    if not mp4_str and output is not None and file_name:
+        mp4_str = str((output / file_name).resolve())
+    elif not file_name and mp4_str:
+        file_name = Path(mp4_str).name
+
+    sched_ep = float(entry.get("scheduled_epoch") or 0.0)
+    sched_iso = str(entry.get("scheduled_at") or "")
+    if not sched_iso and sched_ep > 0:
+        sched_iso = datetime.fromtimestamp(sched_ep).strftime("%Y-%m-%d %H:%M:%S")
+
+    entry_id = str(entry.get("id") or "").strip()
+    if not entry_id:
+        digest = hashlib.sha1(f"{file_name}:{sched_ep:.2f}".encode("utf-8")).hexdigest()[:12]
+        entry_id = f"q_{digest}"
+
+    raw_status = str(entry.get("status") or "pending").strip()
+    if raw_status == "scheduled":
+        raw_status = "pending"
+
+    post_title = str(entry.get("post_title") or file_name)
+    description = str(entry.get("description") or "")
+    hashtags = normalize_hashtags(entry.get("hashtags") or [], max_tags=12)
+    caption = str(entry.get("caption") or "").strip()
+    if not caption:
+        caption = compose_tiktok_caption(
+            {"post_title": post_title, "description": description, "hashtags": hashtags}
+        )
+
+    default_attempts = 1 if raw_status in TERMINAL_PUBLISHED_STATUSES else 0
+    try:
+        attempts = max(0, int(entry.get("attempts", default_attempts)))
+    except (TypeError, ValueError):
+        attempts = default_attempts
+
+    last_error = str(entry.get("last_error") if "last_error" in entry else (entry.get("error") or ""))
+    created_at = str(
+        entry.get("created_at")
+        or sched_iso
+        or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    )
+
+    entry.update(
+        {
+            "id": entry_id,
+            "file": file_name,
+            "mp4_path": mp4_str,
+            "post_title": post_title,
+            "description": description,
+            "hashtags": hashtags,
+            "caption": caption,
+            "post_mode": str(entry.get("post_mode") or default_mode).strip().lower(),
+            "privacy_level": str(entry.get("privacy_level") or default_privacy).strip().upper(),
+            "scheduled_epoch": round(sched_ep, 2),
+            "scheduled_at": sched_iso,
+            "status": raw_status,
+            "attempts": attempts,
+            "last_error": last_error,
+            "source_batch_dir": str(entry.get("source_batch_dir") or ""),
+            "created_at": created_at,
+        }
+    )
+    entry.pop("error", None)
+    return entry
+
+
+def _load_queue_unlocked(
+    workspace: Path,
+    *,
+    output: Path | None = None,
+    tcfg: dict | None = None,
+) -> dict:
     p = queue_path(workspace)
+    default_mode = str((tcfg or {}).get("post_mode", "direct"))
+    default_privacy = str((tcfg or {}).get("privacy_level", "PUBLIC_TO_EVERYONE"))
     if not p.exists():
         return {"history": {}, "schedule": []}
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
         if isinstance(data, dict):
-            data.setdefault("history", {})
-            data.setdefault("schedule", [])
+            history = data.get("history")
+            if not isinstance(history, dict):
+                history = {}
+            raw_sched = data.get("schedule")
+            if not isinstance(raw_sched, list):
+                raw_sched = []
+            data["history"] = history
+            data["schedule"] = [
+                _normalize_schedule_entry(
+                    e, output=output, default_mode=default_mode, default_privacy=default_privacy
+                )
+                for e in raw_sched
+                if isinstance(e, dict)
+            ]
             return data
     except (OSError, ValueError):
         pass
     return {"history": {}, "schedule": []}
 
 
-def _save_queue(workspace: Path, queue_data: dict) -> None:
+def _save_queue_unlocked(workspace: Path, queue_data: dict) -> None:
     p = queue_path(workspace)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(queue_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(queue_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def _load_queue(workspace: Path, output: Path | None = None, tcfg: dict | None = None) -> dict:
+    with queue_lock(workspace):
+        return _load_queue_unlocked(workspace, output=output, tcfg=tcfg)
+
+
+def _save_queue(workspace: Path, queue_data: dict) -> None:
+    with queue_lock(workspace):
+        _save_queue_unlocked(workspace, queue_data)
+
+
+def mutate_queue(
+    workspace: Path,
+    mutator: Callable[[dict], object],
+    *,
+    output: Path | None = None,
+    tcfg: dict | None = None,
+) -> object:
+    """Atomically read-modify-write workspace/tiktok_queue.json under exclusive workspace/.queue.lock."""
+    with queue_lock(workspace):
+        qdata = _load_queue_unlocked(workspace, output=output, tcfg=tcfg)
+        result = mutator(qdata)
+        _save_queue_unlocked(workspace, qdata)
+        return result
 
 
 def _clip_signature(mp4_path: Path) -> str:
     st = mp4_path.stat()
     return f"{mp4_path.name}:{st.st_size}"
+
+
+def _build_queue_entry(
+    it: PostItem,
+    *,
+    sched_ts: float,
+    mode: str,
+    privacy: str,
+    status: str = "pending",
+) -> dict:
+    sched_iso = datetime.fromtimestamp(sched_ts).strftime("%Y-%m-%d %H:%M:%S")
+    now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    mp4_abs = str(it.mp4_path.resolve())
+    sig = _clip_signature(it.mp4_path) if it.mp4_path.exists() else f"{it.mp4_path.name}:pending"
+    return {
+        "id": f"q_{secrets.token_hex(6)}",
+        "file": it.mp4_path.name,
+        "mp4_path": mp4_abs,
+        "signature": sig,
+        "post_title": it.post_title,
+        "description": it.description,
+        "hashtags": list(it.hashtags),
+        "caption": it.caption,
+        "post_mode": mode,
+        "privacy_level": privacy,
+        "scheduled_epoch": round(sched_ts, 2),
+        "scheduled_at": sched_iso,
+        "status": status,
+        "attempts": 0,
+        "last_error": "",
+        "source_batch_dir": it.source_batch_dir,
+        "created_at": now_iso,
+    }
+
+
+def enqueue_clips(
+    workspace: Path,
+    output: Path,
+    cfg: dict,
+    *,
+    interval_minutes: float | None = None,
+    only: set[int] | None = None,
+    max_clips: int | None = None,
+    post_mode: str | None = None,
+    privacy_level: str | None = None,
+    force: bool = False,
+    dry_run: bool = False,
+    lang: str | None = None,
+    mp4_paths: list[Path] | None = None,
+    batch_sources: list[tuple[Path, str]] | None = None,
+) -> tuple[list[dict], list[str]]:
+    """Non-blocking enqueue into workspace/tiktok_queue.json, chaining onto any existing pending schedule.
+
+    When dry_run=True, computes and prints the preview schedule without modifying tiktok_queue.json on disk.
+    Returns (enqueued_entries, skipped_filenames).
+    """
+    tcfg = cfg.get("tiktok", {})
+    if interval_minutes is None:
+        interval_minutes = parse_interval_minutes(tcfg.get("publish_interval_minutes", 180))
+    interval_sec = max(0.0, float(interval_minutes) * 60.0)
+    mode = (post_mode or str(tcfg.get("post_mode", "direct"))).strip().lower()
+    if mode not in POST_MODES:
+        raise ValueError(f"Invalid TikTok post_mode {mode!r} (expected {', '.join(POST_MODES)})")
+    privacy = (privacy_level or str(tcfg.get("privacy_level", "PUBLIC_TO_EVERYONE"))).strip().upper()
+
+    items = collect_post_items(
+        workspace,
+        output,
+        cfg,
+        only=only,
+        max_clips=max_clips,
+        lang=lang,
+        require_mp4=not dry_run,
+        mp4_paths=mp4_paths,
+        batch_sources=batch_sources,
+    )
+
+    skipped: list[str] = []
+    created_entries: list[dict] = []
+    now = time.time()
+    existing_active_count = 0
+
+    with queue_lock(workspace):
+        qdata = _load_queue_unlocked(workspace, output=output, tcfg=tcfg)
+        history: dict = qdata["history"]
+        schedule: list[dict] = qdata["schedule"]
+
+        to_queue: list[PostItem] = []
+        for it in items:
+            mp4_abs = str(it.mp4_path.resolve())
+            sig = _clip_signature(it.mp4_path) if it.mp4_path.exists() else f"{it.mp4_path.name}:pending"
+            prev_hist = history.get(sig)
+            if prev_hist and prev_hist.get("status") in TERMINAL_PUBLISHED_STATUSES and not force:
+                print(
+                    f"[tiktok] skipping {it.mp4_path.name}: already published on "
+                    f"{prev_hist.get('published_at', 'earlier run')} (use --force to repost)"
+                )
+                skipped.append(it.mp4_path.name)
+                continue
+
+            active_dup = next(
+                (
+                    e for e in schedule
+                    if e.get("status") in ACTIVE_QUEUE_STATUSES
+                    and (e.get("mp4_path") == mp4_abs or e.get("file") == it.mp4_path.name)
+                ),
+                None,
+            )
+            if active_dup is not None and not force:
+                print(
+                    f"[tiktok] skipping {it.mp4_path.name}: already queued in schedule for "
+                    f"{active_dup.get('scheduled_at', 'soon')} (status={active_dup.get('status')})"
+                )
+                skipped.append(it.mp4_path.name)
+                continue
+
+            if force and not dry_run:
+                # Cancel older pending/failed duplicates for this exact file before re-queueing
+                for e in schedule:
+                    if e.get("status") in ("pending", "failed") and (
+                        e.get("mp4_path") == mp4_abs or e.get("file") == it.mp4_path.name
+                    ):
+                        e["status"] = "cancelled"
+                        e["last_error"] = "Superseded by --force re-enqueue"
+
+            to_queue.append(it)
+
+        active_epochs = [
+            float(e.get("scheduled_epoch") or 0.0)
+            for e in schedule
+            if e.get("status") in ACTIVE_QUEUE_STATUSES
+        ]
+        existing_active_count = len(active_epochs)
+        start_ts = max(now, max(active_epochs) + interval_sec) if active_epochs else now
+
+        for idx, it in enumerate(to_queue):
+            sched_ts = start_ts + idx * interval_sec
+            entry = _build_queue_entry(
+                it,
+                sched_ts=sched_ts,
+                mode=mode,
+                privacy=privacy,
+                status="dry_run" if dry_run else "pending",
+            )
+            created_entries.append(entry)
+
+        if not dry_run and created_entries:
+            schedule.extend(created_entries)
+            _save_queue_unlocked(workspace, qdata)
+
+    if not created_entries:
+        print("[tiktok] no new clips to enqueue (all selected clips are already published or queued).")
+        return [], skipped
+
+    chain_note = f" (chained after {existing_active_count} existing pending clip(s))" if existing_active_count else ""
+    if dry_run:
+        print(
+            f"[tiktok] DRY RUN — {len(created_entries)} clip(s) would be queued "
+            f"({mode}, {format_interval(interval_minutes)}){chain_note}:"
+        )
+    else:
+        print(
+            f"[tiktok] enqueued {len(created_entries)} clip(s) into {queue_path(workspace).name} "
+            f"({mode}, {format_interval(interval_minutes)}){chain_note}:"
+        )
+
+    for idx, entry in enumerate(created_entries, 1):
+        is_due_now = float(entry["scheduled_epoch"]) <= now + 5.0
+        when_label = "NOW" if is_due_now else entry["scheduled_at"]
+        print(f"\n        {idx:02d}  [{when_label}]  {entry['file']}  (id={entry['id']})")
+        print(f"            Title: {entry['post_title']}")
+        print(f"            Desc:  {entry['description']}")
+        print(f"            Tags:  {' '.join(entry['hashtags'])}")
+
+    return created_entries, skipped
 
 
 def publish_clips(
@@ -969,91 +1332,71 @@ def publish_clips(
     mp4_paths: list[Path] | None = None,
     batch_sources: list[tuple[Path, str]] | None = None,
 ) -> tuple[list[str], list[str]]:
-    """Publish or schedule rendered clips to TikTok at the chosen interval. Returns (published, failed)."""
+    """Legacy foreground blocking publisher (or non-destructive schedule preview when dry_run=True)."""
+    if dry_run:
+        preview_entries, _ = enqueue_clips(
+            workspace,
+            output,
+            cfg,
+            interval_minutes=interval_minutes,
+            only=only,
+            max_clips=max_clips,
+            post_mode=post_mode,
+            privacy_level=privacy_level,
+            force=force,
+            dry_run=True,
+            lang=lang,
+            mp4_paths=mp4_paths,
+            batch_sources=batch_sources,
+        )
+        return [e["file"] for e in preview_entries], []
+
     tcfg = cfg.get("tiktok", {})
     if interval_minutes is None:
         interval_minutes = parse_interval_minutes(tcfg.get("publish_interval_minutes", 180))
     interval_sec = max(0.0, float(interval_minutes) * 60.0)
     mode = (post_mode or str(tcfg.get("post_mode", "direct"))).strip().lower()
+    privacy = (privacy_level or str(tcfg.get("privacy_level", "PUBLIC_TO_EVERYONE"))).strip().upper()
 
-    items = collect_post_items(
+    acc = get_account_status(workspace, cfg, verify_remote=True)
+    if acc is None:
+        raise RuntimeError("No TikTok account connected — run `--tiktok-connect` first.")
+
+    queued_entries, _ = enqueue_clips(
         workspace,
         output,
         cfg,
+        interval_minutes=interval_minutes,
         only=only,
         max_clips=max_clips,
+        post_mode=mode,
+        privacy_level=privacy,
+        force=force,
+        dry_run=False,
         lang=lang,
-        require_mp4=not dry_run,
         mp4_paths=mp4_paths,
         batch_sources=batch_sources,
     )
-    qdata = _load_queue(workspace)
-    history: dict = qdata["history"]
-
-    pending: list[PostItem] = []
-    for it in items:
-        sig = _clip_signature(it.mp4_path) if it.mp4_path.exists() else f"{it.mp4_path.name}:pending"
-        prev = history.get(sig)
-        if prev and prev.get("status") in ("PUBLISH_COMPLETE", "SEND_TO_USER_INBOX") and not force:
-            print(
-                f"[tiktok] skipping {it.mp4_path.name}: already published on "
-                f"{prev.get('published_at', 'earlier run')} (use --force to repost)"
-            )
-            continue
-        pending.append(it)
-
-    if not pending:
-        print("[tiktok] all selected clips have already been published.")
+    if not queued_entries:
         return [], []
 
-    if not dry_run:
-        acc = get_account_status(workspace, cfg, verify_remote=True)
-        if acc is None:
-            raise RuntimeError("No TikTok account connected — run `--tiktok-connect` first.")
-        print(f"[tiktok] publishing {len(pending)} clip(s) to {acc.label} ({mode}, {format_interval(interval_minutes)})")
-    else:
-        print(f"[tiktok] DRY RUN — {len(pending)} clip(s) scheduled ({mode}, {format_interval(interval_minutes)}):")
-
-    base_ts = time.time()
-    schedule_entries = []
-    for idx, it in enumerate(pending):
-        sched_ts = base_ts + idx * interval_sec
-        sched_iso = datetime.fromtimestamp(sched_ts).strftime("%Y-%m-%d %H:%M:%S")
-        when_label = "NOW" if idx == 0 or interval_sec <= 0 else sched_iso
-        print(f"\n        {idx + 1:02d}  [{when_label}]  {it.mp4_path.name}")
-        print(f"            Title: {it.post_title}")
-        print(f"            Desc:  {it.description}")
-        print(f"            Tags:  {' '.join(it.hashtags)}")
-        schedule_entries.append(
-            {
-                "file": it.mp4_path.name,
-                "post_title": it.post_title,
-                "description": it.description,
-                "hashtags": it.hashtags,
-                "scheduled_at": sched_iso,
-                "scheduled_epoch": round(sched_ts, 2),
-                "status": "dry_run" if dry_run else "scheduled",
-            }
-        )
-
-    qdata["schedule"] = schedule_entries
-    _save_queue(workspace, qdata)
-
-    if dry_run:
-        return [it.mp4_path.name for it in pending], []
-
+    print(
+        f"\n[tiktok] foreground blocking mode active — publishing {len(queued_entries)} clip(s) to {acc.label} "
+        f"({mode}, {format_interval(interval_minutes)})"
+    )
     published: list[str] = []
     failed: list[str] = []
 
-    for idx, it in enumerate(pending):
-        target_ts = schedule_entries[idx]["scheduled_epoch"]
+    for idx, entry in enumerate(queued_entries):
+        entry_id = entry["id"]
+        target_ts = float(entry["scheduled_epoch"])
         while True:
             remaining = target_ts - time.time()
             if remaining <= 0:
                 break
-            target_clock = schedule_entries[idx]["scheduled_at"]
+            target_clock = entry["scheduled_at"]
             print(
-                f"\r[tiktok] next post ({idx + 1}/{len(pending)}: {it.mp4_path.name}) "
+                f"\r[tiktok] next post ({idx + 1}/{len(queued_entries)}: {entry['file']}) "
                 f"in {_fmt_countdown(remaining)}  (at {target_clock})",
                 end="",
                 flush=True,
@@ -1062,37 +1405,81 @@ def publish_clips(
         if idx > 0 and interval_sec > 0:
             print()
 
-        print(f"\n[tiktok] posting {idx + 1}/{len(pending)}: {it.mp4_path.name}")
-        print(f"[tiktok]   title: {it.post_title}")
-        print(f"[tiktok]   tags:  {' '.join(it.hashtags)}")
+        mp4_path = Path(entry["mp4_path"])
+        item = PostItem(
+            index=idx + 1,
+            stem=mp4_path.stem,
+            mp4_path=mp4_path,
+            post_title=entry["post_title"],
+            description=entry["description"],
+            hashtags=list(entry["hashtags"]),
+            caption=entry["caption"],
+            source_batch_dir=entry.get("source_batch_dir", ""),
+        )
+
+        def _mark_uploading(qd: dict, eid: str = entry_id) -> None:
+            for e in qd["schedule"]:
+                if e.get("id") == eid:
+                    e["status"] = "uploading"
+                    break
+
+        mutate_queue(workspace, _mark_uploading, output=output, tcfg=tcfg)
+        print(f"\n[tiktok] posting {idx + 1}/{len(queued_entries)}: {entry['file']}")
+        print(f"[tiktok]   title: {entry['post_title']}")
+        print(f"[tiktok]   tags:  {' '.join(entry['hashtags'])}")
         try:
             pub_id, final_status = publish_single_video(
-                workspace, cfg, it, post_mode=mode, privacy_level=privacy_level
+                workspace, cfg, item, post_mode=mode, privacy_level=privacy_level
             )
             now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            sig = _clip_signature(it.mp4_path)
-            history[sig] = {
-                "file": it.mp4_path.name,
-                "publish_id": pub_id,
-                "status": final_status,
-                "published_at": now_iso,
-                "post_title": it.post_title,
-            }
-            schedule_entries[idx]["status"] = final_status
-            schedule_entries[idx]["publish_id"] = pub_id
-            schedule_entries[idx]["published_at"] = now_iso
-            _save_queue(workspace, qdata)
-            print(f"[tiktok]   published OK (publish_id={pub_id}, status={final_status})")
-            published.append(it.mp4_path.name)
+            sig = _clip_signature(mp4_path)
 
-            # Respect TikTok's 6 requests/minute rate limit when posting back-to-back
-            if interval_sec == 0 and idx + 1 < len(pending):
+            def _mark_done(
+                qd: dict,
+                eid: str = entry_id,
+                s_sig: str = sig,
+                p_id: str = pub_id,
+                st: str = final_status,
+                ts_iso: str = now_iso,
+                f_name: str = entry["file"],
+                p_title: str = entry["post_title"],
+            ) -> None:
+                qd["history"][s_sig] = {
+                    "file": f_name,
+                    "publish_id": p_id,
+                    "status": st,
+                    "published_at": ts_iso,
+                    "post_title": p_title,
+                }
+                qd["last_uploaded_epoch"] = round(time.time(), 2)
+                for e in qd["schedule"]:
+                    if e.get("id") == eid:
+                        e["status"] = st
+                        e["publish_id"] = p_id
+                        e["published_at"] = ts_iso
+                        e["attempts"] = int(e.get("attempts", 0)) + 1
+                        e["last_error"] = ""
+                        break
+
+            mutate_queue(workspace, _mark_done, output=output, tcfg=tcfg)
+            print(f"[tiktok]   published OK (publish_id={pub_id}, status={final_status})")
+            published.append(entry["file"])
+
+            if interval_sec == 0 and idx + 1 < len(queued_entries):
                 time.sleep(11.0)
         except (RuntimeError, OSError, ValueError, requests.RequestException) as exc:
-            print(f"[tiktok] FAILED {it.mp4_path.name}: {exc}")
-            schedule_entries[idx]["status"] = "failed"
-            schedule_entries[idx]["error"] = str(exc)
-            _save_queue(workspace, qdata)
-            failed.append(it.mp4_path.name)
+            err_str = str(exc)
+            print(f"[tiktok] FAILED {entry['file']}: {err_str}")
+
+            def _mark_failed(qd: dict, eid: str = entry_id, err: str = err_str) -> None:
+                for e in qd["schedule"]:
+                    if e.get("id") == eid:
+                        e["status"] = "failed"
+                        e["attempts"] = int(e.get("attempts", 0)) + 1
+                        e["last_error"] = err
+                        break
+
+            mutate_queue(workspace, _mark_failed, output=output, tcfg=tcfg)
+            failed.append(entry["file"])
 
     return published, failed

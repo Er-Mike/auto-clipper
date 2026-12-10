@@ -22,6 +22,7 @@ from PIL import Image
 
 import clip_finder
 import renderer
+import scheduler
 import tiktok
 
 ROOT = Path(__file__).resolve().parent
@@ -66,7 +67,15 @@ TIKTOK_PRIVACY_OPTIONS = list(tiktok.PRIVACY_LEVELS)
 TOKEN_SPLIT_RE = re.compile(r"(\r\n|\n|\r)")
 BATCH_PROGRESS_RE = re.compile(r"\[batch\s+(\d+)/(\d+)\]")
 QUEUE_PLACEHOLDER = "Paste one or more YouTube/Twitch URLs or local video paths (one per line)"
-PROTECTED_WORKSPACE_FILES = frozenset({tiktok.AUTH_FILENAME, tiktok.QUEUE_FILENAME})
+PROTECTED_WORKSPACE_FILES = frozenset(
+    {
+        tiktok.AUTH_FILENAME,
+        tiktok.QUEUE_FILENAME,
+        tiktok.QUEUE_LOCK_FILENAME,
+        scheduler.TICK_LOCK_FILENAME,
+        scheduler.SCHEDULER_LOG_FILENAME,
+    }
+)
 
 # Color palette (obsidian dark theme)
 BG_ROOT = "#0f1117"
@@ -373,15 +382,28 @@ def _interval_preset_label(minutes: float) -> str:
     return f"{minutes:g}m"
 
 
+QUEUE_STATUS_STYLES: dict[str, tuple[str, str, str]] = {
+    "pending": ("PENDING", "#1e3a8a", "#60a5fa"),
+    "uploading": ("UPLOADING", "#0f766e", "#2dd4bf"),
+    "PUBLISH_COMPLETE": ("PUBLISHED", "#064e3b", "#34d399"),
+    "SEND_TO_USER_INBOX": ("INBOX", "#064e3b", "#34d399"),
+    "PROCESSING_UPLOAD": ("PROCESSING", "#78350f", "#fbbf24"),
+    "failed": ("FAILED", "#7f1d1d", "#f87171"),
+    "cancelled": ("CANCELLED", "#232938", "#94a3b8"),
+}
+
+
 class TikTokManagerWindow(ctk.CTkToplevel):
-    """Dark-mode window for TikTok OAuth setup, publishing options, and clip title/description/hashtag editing."""
+    """Dark-mode window for TikTok queue/scheduler control, OAuth setup, and clip copy editing."""
 
     def __init__(self, app: AutoClipperApp) -> None:
         super().__init__(app, fg_color=BG_ROOT)
         self._app = app
-        self.title("Auto-Clipper — TikTok Account & Post Copy")
-        self.geometry("820x680")
-        self.minsize(720, 600)
+        self.title("Auto-Clipper — TikTok Queue, Scheduler & Account")
+        self.geometry("950x730")
+        self.minsize(820, 620)
+        self._auto_poll_after_id: str | None = None
+        self._last_queue_sig: str = ""
 
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=1)
@@ -432,7 +454,7 @@ class TikTokManagerWindow(ctk.CTkToplevel):
             command=self._on_disconnect,
         ).grid(row=0, column=3, padx=(0, 12), pady=10)
 
-        # Tabs: 1) API & Publishing Settings, 2) Clip Titles, Descriptions & Hashtags
+        # Tabs: 1) Queue & Scheduler, 2) Titles, Descriptions & Hashtags, 3) API & Account Settings
         self._tabs = ctk.CTkTabview(
             self,
             fg_color=BG_CARD,
@@ -445,18 +467,540 @@ class TikTokManagerWindow(ctk.CTkToplevel):
             corner_radius=10,
         )
         self._tabs.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 14))
-        tab_api = self._tabs.add("API & Account Settings")
+        tab_queue = self._tabs.add("Queue & Scheduler")
         tab_copy = self._tabs.add("Titles, Descriptions & Hashtags")
+        tab_api = self._tabs.add("API & Account Settings")
 
-        self._build_api_tab(tab_api)
+        self._build_queue_tab(tab_queue)
         self._build_copy_tab(tab_copy)
+        self._build_api_tab(tab_api)
         self.refresh_state()
+        self.protocol("WM_DELETE_WINDOW", self._on_close_window)
         self.after(80, self._bring_to_front)
+        self._schedule_queue_poll()
+
+    def _on_close_window(self) -> None:
+        if self._auto_poll_after_id is not None:
+            self.after_cancel(self._auto_poll_after_id)
+            self._auto_poll_after_id = None
+        self.destroy()
+
+    def _schedule_queue_poll(self) -> None:
+        if not self.winfo_exists():
+            return
+        self._refresh_queue_tab(only_if_changed=True)
+        self._auto_poll_after_id = self.after(4500, self._schedule_queue_poll)
 
     def _bring_to_front(self) -> None:
         if self.winfo_exists():
             self.lift()
             self.focus_force()
+
+    def _build_queue_tab(self, parent: ctk.CTkFrame) -> None:
+        parent.grid_columnconfigure(0, weight=1)
+        parent.grid_rowconfigure(1, weight=1)
+
+        cfg = self._app._load_config()
+        mcfg = cfg.get("maintenance", {})
+        self._auto_clean_batch_var = tk.BooleanVar(
+            value=bool(mcfg.get("auto_clean_batch_cache", False))
+        )
+        self._scheduler_active = False
+
+        # Row 0: Background scheduler bar
+        sched_bar = ctk.CTkFrame(
+            parent, fg_color=BG_INPUT, corner_radius=8, border_width=1, border_color=BORDER_SUBTLE
+        )
+        sched_bar.grid(row=0, column=0, sticky="ew", padx=10, pady=(8, 8))
+        sched_bar.grid_columnconfigure(1, weight=1)
+
+        self._sched_badge = ctk.CTkLabel(
+            sched_bar,
+            text="  ●  Inactive  ",
+            corner_radius=12,
+            height=26,
+            padx=10,
+            fg_color="#232938",
+            text_color=TEXT_MUTED,
+            font=ctk.CTkFont(size=12, weight="bold"),
+        )
+        self._sched_badge.grid(row=0, column=0, padx=(10, 8), pady=10, sticky="w")
+
+        self._sched_detail_label = ctk.CTkLabel(
+            sched_bar, text="", text_color=TEXT_MUTED, font=ctk.CTkFont(size=12)
+        )
+        self._sched_detail_label.grid(row=0, column=1, padx=4, pady=10, sticky="w")
+
+        self._sched_toggle_btn = ctk.CTkButton(
+            sched_bar,
+            text="Enable Background Scheduler",
+            width=206,
+            height=30,
+            fg_color=BTN_PRIMARY,
+            hover_color=BTN_PRIMARY_HOVER,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._on_toggle_scheduler,
+        )
+        self._sched_toggle_btn.grid(row=0, column=2, padx=4, pady=10)
+
+        self._tick_now_btn = ctk.CTkButton(
+            sched_bar,
+            text="Run Queue Tick Now",
+            width=154,
+            height=30,
+            fg_color=BTN_TEAL,
+            hover_color=BTN_TEAL_HOVER,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._on_run_tick_now,
+        )
+        self._tick_now_btn.grid(row=0, column=3, padx=4, pady=10)
+
+        ctk.CTkButton(
+            sched_bar,
+            text="Clear Failed",
+            width=96,
+            height=30,
+            fg_color=BTN_SECONDARY,
+            hover_color=BTN_SECONDARY_HOVER,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            font=ctk.CTkFont(size=12),
+            command=self._on_clear_failed,
+        ).grid(row=0, column=4, padx=4, pady=10)
+
+        ctk.CTkButton(
+            sched_bar,
+            text="Refresh",
+            width=76,
+            height=30,
+            fg_color=BTN_SECONDARY,
+            hover_color=BTN_SECONDARY_HOVER,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            font=ctk.CTkFont(size=12),
+            command=lambda: self._refresh_queue_tab(only_if_changed=False),
+        ).grid(row=0, column=5, padx=(4, 10), pady=10)
+
+        # Row 1: Scrollable list of queued items
+        self._queue_scroll = ctk.CTkScrollableFrame(
+            parent,
+            fg_color=BG_CONSOLE,
+            corner_radius=8,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+        )
+        self._queue_scroll.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 8))
+        self._queue_scroll.grid_columnconfigure(0, weight=1)
+
+        # Row 2: Batch media cache cleanup & maintenance footer
+        maint_bar = ctk.CTkFrame(parent, fg_color="transparent")
+        maint_bar.grid(row=2, column=0, sticky="ew", padx=10, pady=(2, 6))
+        maint_bar.grid_columnconfigure(2, weight=1)
+
+        ctk.CTkCheckBox(
+            maint_bar,
+            text="Auto-clean heavy batch media cache after publish",
+            variable=self._auto_clean_batch_var,
+            command=self._on_toggle_auto_clean_batch,
+            checkbox_width=18,
+            checkbox_height=18,
+            border_color=BORDER_INPUT,
+            fg_color=BTN_PRIMARY,
+            hover_color=BTN_PRIMARY_HOVER,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(size=12),
+        ).grid(row=0, column=0, sticky="w", padx=(2, 12))
+
+        self._clean_batch_btn = ctk.CTkButton(
+            maint_bar,
+            text="Clean Batch Cache",
+            width=158,
+            height=30,
+            fg_color=BTN_SECONDARY,
+            hover_color=BTN_SECONDARY_HOVER,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._on_clean_batch_cache,
+        )
+        self._clean_batch_btn.grid(row=0, column=1, padx=(0, 10))
+
+        self._queue_feedback = ctk.CTkLabel(
+            maint_bar, text="", text_color=TEXT_MUTED, font=ctk.CTkFont(size=12)
+        )
+        self._queue_feedback.grid(row=0, column=2, sticky="w")
+
+    def _refresh_queue_tab(self, *, only_if_changed: bool = False) -> None:
+        if not self.winfo_exists():
+            return
+        cfg = self._app._load_config()
+        ws = self._app._workspace_dir()
+        out = self._app._output_dir()
+        sys_st = scheduler.get_systemd_scheduler_status()
+        qdata = scheduler.get_queue_snapshot(ws, cfg, output=out)
+        schedule: list[dict] = qdata.get("schedule", [])
+        history: dict = qdata.get("history", {})
+        cache_folders, cache_bytes = scheduler.scan_batch_media_caches(ws)
+
+        sig_payload = json.dumps(
+            {
+                "sys": sys_st["label"],
+                "sched": schedule,
+                "hist_len": len(history),
+                "cache": [cache_folders, cache_bytes],
+            },
+            sort_keys=True,
+        )
+        if only_if_changed and sig_payload == self._last_queue_sig:
+            return
+        self._last_queue_sig = sig_payload
+
+        self._scheduler_active = bool(sys_st["active"] or sys_st["installed"])
+        if sys_st["active"]:
+            self._sched_badge.configure(
+                text="  ●  Active (systemd)  ", fg_color="#064e3b", text_color="#34d399"
+            )
+            self._sched_toggle_btn.configure(
+                text="Disable Background Scheduler",
+                fg_color=BTN_SECONDARY,
+                hover_color=BTN_SECONDARY_HOVER,
+            )
+        elif sys_st["installed"]:
+            self._sched_badge.configure(
+                text="  ●  Installed (inactive)  ", fg_color="#78350f", text_color="#fbbf24"
+            )
+            self._sched_toggle_btn.configure(
+                text="Enable Background Scheduler",
+                fg_color=BTN_PRIMARY,
+                hover_color=BTN_PRIMARY_HOVER,
+            )
+        else:
+            self._sched_badge.configure(
+                text="  ●  Inactive  ", fg_color="#232938", text_color=TEXT_MUTED
+            )
+            self._sched_toggle_btn.configure(
+                text="Enable Background Scheduler",
+                fg_color=BTN_PRIMARY,
+                hover_color=BTN_PRIMARY_HOVER,
+            )
+
+        pend_n = sum(1 for e in schedule if e.get("status") in ("pending", "uploading"))
+        fail_n = sum(1 for e in schedule if e.get("status") == "failed")
+        self._sched_detail_label.configure(
+            text=f"{pend_n} pending  •  {fail_n} failed  •  {len(history)} published in history"
+        )
+        cache_str = _format_bytes(cache_bytes) if cache_bytes > 0 else "0 MB"
+        self._clean_batch_btn.configure(
+            text=f"Clean Batch Cache ({cache_str})" if cache_bytes > 0 else "Clean Batch Cache"
+        )
+        self._auto_clean_batch_var.set(
+            bool(cfg.get("maintenance", {}).get("auto_clean_batch_cache", False))
+        )
+
+        for child in self._queue_scroll.winfo_children():
+            child.destroy()
+
+        if not schedule:
+            ctk.CTkLabel(
+                self._queue_scroll,
+                text=(
+                    "Queue is currently empty.\n"
+                    "Click '▲ Publish to TikTok' on the main window (or enable 'Auto-post after Render') "
+                    "to enqueue clips non-blockingly."
+                ),
+                text_color=TEXT_DIM,
+                justify="center",
+                font=ctk.CTkFont(size=12),
+            ).grid(row=0, column=0, padx=16, pady=36)
+            return
+
+        # Order: active/failed first by scheduled_epoch, then recently completed
+        def _row_sort_key(e: dict) -> tuple[int, float]:
+            st = str(e.get("status") or "pending")
+            bucket = 0 if st in ("uploading", "pending", "failed") else 1
+            ep = float(e.get("scheduled_epoch") or 0.0)
+            return (bucket, ep if bucket == 0 else -ep)
+
+        for row_idx, entry in enumerate(sorted(schedule, key=_row_sort_key)):
+            self._build_queue_item_row(row_idx, entry)
+
+    def _build_queue_item_row(self, row_idx: int, entry: dict) -> None:
+        item_id = str(entry.get("id") or "")
+        raw_status = str(entry.get("status") or "pending")
+        badge_txt, badge_bg, badge_fg = QUEUE_STATUS_STYLES.get(
+            raw_status, (raw_status.upper()[:12], "#232938", TEXT_MUTED)
+        )
+        is_done = raw_status in tiktok.TERMINAL_PUBLISHED_STATUSES
+        is_uploading = raw_status == "uploading"
+
+        row_card = ctk.CTkFrame(
+            self._queue_scroll,
+            fg_color=BG_CARD,
+            corner_radius=8,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+        )
+        row_card.grid(row=row_idx, column=0, sticky="ew", padx=6, pady=4)
+        row_card.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            row_card,
+            text=f" {badge_txt} ",
+            corner_radius=8,
+            width=92,
+            height=24,
+            fg_color=badge_bg,
+            text_color=badge_fg,
+            font=ctk.CTkFont(size=11, weight="bold"),
+        ).grid(row=0, column=0, rowspan=2, padx=(10, 8), pady=8, sticky="w")
+
+        when_txt = str(entry.get("published_at") or entry.get("scheduled_at") or "n/a")
+        mode_txt = str(entry.get("post_mode") or "direct")
+        att = int(entry.get("attempts") or 0)
+        att_sfx = f"  •  attempts: {att}" if att > 0 else ""
+        meta_str = f"{when_txt}  •  {mode_txt}{att_sfx}  •  {entry.get('file', '')}"
+
+        ctk.CTkLabel(
+            row_card,
+            text=meta_str,
+            text_color=TEXT_PRIMARY if not is_done else TEXT_MUTED,
+            anchor="w",
+            font=ctk.CTkFont(size=12, weight="bold"),
+        ).grid(row=0, column=1, sticky="ew", padx=4, pady=(7, 0))
+
+        sub_text = str(entry.get("post_title") or "")
+        sub_color = TEXT_MUTED
+        if entry.get("last_error") and raw_status in ("failed", "pending"):
+            sub_text = f"Error: {entry['last_error']}"
+            sub_color = "#f87171"
+
+        ctk.CTkLabel(
+            row_card,
+            text=sub_text[:105] + ("..." if len(sub_text) > 105 else ""),
+            text_color=sub_color,
+            anchor="w",
+            font=ctk.CTkFont(size=11),
+        ).grid(row=1, column=1, sticky="ew", padx=4, pady=(0, 7))
+
+        btns = ctk.CTkFrame(row_card, fg_color="transparent")
+        btns.grid(row=0, column=2, rowspan=2, padx=(6, 10), pady=6, sticky="e")
+
+        if not is_done and not is_uploading:
+            ctk.CTkButton(
+                btns,
+                text="Publish Now",
+                width=92,
+                height=26,
+                fg_color=BTN_PINK,
+                hover_color=BTN_PINK_HOVER,
+                font=ctk.CTkFont(size=11, weight="bold"),
+                command=lambda eid=item_id: self._on_item_publish_now(eid),
+            ).grid(row=0, column=0, padx=2)
+
+            ctk.CTkButton(
+                btns,
+                text="Reschedule",
+                width=86,
+                height=26,
+                fg_color=BTN_SECONDARY,
+                hover_color=BTN_SECONDARY_HOVER,
+                border_width=1,
+                border_color=BORDER_INPUT,
+                font=ctk.CTkFont(size=11),
+                command=lambda eid=item_id, cur_t=when_txt: self._on_item_reschedule(eid, cur_t),
+            ).grid(row=0, column=1, padx=2)
+
+        if raw_status in ("failed", "cancelled"):
+            ctk.CTkButton(
+                btns,
+                text="Retry",
+                width=58,
+                height=26,
+                fg_color=BTN_PRIMARY,
+                hover_color=BTN_PRIMARY_HOVER,
+                font=ctk.CTkFont(size=11, weight="bold"),
+                command=lambda eid=item_id: self._on_item_retry(eid),
+            ).grid(row=0, column=2, padx=2)
+
+        if not is_uploading:
+            ctk.CTkButton(
+                btns,
+                text="Remove",
+                width=68,
+                height=26,
+                fg_color=BTN_SECONDARY,
+                hover_color=BTN_DANGER_HOVER,
+                border_width=1,
+                border_color=BORDER_INPUT,
+                font=ctk.CTkFont(size=11),
+                command=lambda eid=item_id: self._on_item_remove(eid),
+            ).grid(row=0, column=3, padx=(2, 0))
+
+    def _on_toggle_scheduler(self) -> None:
+        sys_st = scheduler.get_systemd_scheduler_status()
+        want_disable = bool(sys_st["active"])
+        self._queue_feedback.configure(
+            text="Updating systemd --user timer...", text_color="#60a5fa"
+        )
+
+        def _worker() -> None:
+            if want_disable:
+                ok, msg = scheduler.uninstall_systemd_scheduler()
+            else:
+                ok, msg = scheduler.install_systemd_scheduler(
+                    project_root=ROOT, config_path=CONFIG_PATH
+                )
+
+            def _done() -> None:
+                self._app._append_log(f"[gui] {msg}\n")
+                if not self.winfo_exists():
+                    return
+                short_msg = msg.splitlines()[0]
+                self._queue_feedback.configure(
+                    text=short_msg[:88],
+                    text_color="#34d399" if ok else "#fbbf24",
+                )
+                self._refresh_queue_tab(only_if_changed=False)
+                self._app._refresh_tiktok_badge()
+
+            self.after(0, _done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_run_tick_now(self) -> None:
+        if self._app._proc is not None:
+            self._queue_feedback.configure(
+                text="Another pipeline task is running — wait or stop it first.",
+                text_color="#fbbf24",
+            )
+            return
+        self._queue_feedback.configure(text="Running queue tick...", text_color="#60a5fa")
+        self._app.start_queue_command(["--queue-tick"])
+
+    def _on_clear_failed(self) -> None:
+        cfg = self._app._load_config()
+        ws = self._app._workspace_dir()
+        out = self._app._output_dir()
+        removed = scheduler.clear_failed_entries(ws, cfg, output=out)
+        self._queue_feedback.configure(
+            text=f"Cleared {removed} failed/cancelled item(s) ✓", text_color="#34d399"
+        )
+        self._refresh_queue_tab(only_if_changed=False)
+        self._app._refresh_tiktok_badge()
+
+    def _on_item_publish_now(self, item_id: str) -> None:
+        if self._app._proc is not None:
+            self._queue_feedback.configure(
+                text="Another task is already running — stop it first.",
+                text_color="#fbbf24",
+            )
+            return
+        self._queue_feedback.configure(
+            text=f"Uploading {item_id} now (see main log console)...", text_color="#60a5fa"
+        )
+        self._app.start_queue_command(["--queue-publish-now", item_id])
+
+    def _on_item_reschedule(self, item_id: str, current_time: str) -> None:
+        dialog = ctk.CTkInputDialog(
+            text=(
+                f"Current time: {current_time}\n"
+                "Enter new schedule (e.g. +30m, +3h, now, 18:30, or YYYY-MM-DD HH:MM):"
+            ),
+            title="Reschedule Queued Clip",
+        )
+        spec = dialog.get_input()
+        if spec is None or not spec.strip():
+            return
+        try:
+            new_iso = scheduler.reschedule_queue_entry(
+                self._app._workspace_dir(),
+                item_id,
+                spec.strip(),
+                cfg=self._app._load_config(),
+                output=self._app._output_dir(),
+            )
+            self._queue_feedback.configure(
+                text=f"Rescheduled for {new_iso} ✓", text_color="#34d399"
+            )
+            self._app._append_log(f"[gui] Rescheduled queue item {item_id} -> {new_iso}\n")
+            self._refresh_queue_tab(only_if_changed=False)
+            self._app._refresh_tiktok_badge()
+        except ValueError as exc:
+            self._queue_feedback.configure(text=f"Invalid time: {exc}", text_color="#f87171")
+
+    def _on_item_retry(self, item_id: str) -> None:
+        ok = scheduler.retry_queue_entry(
+            self._app._workspace_dir(),
+            item_id,
+            schedule_now=True,
+            cfg=self._app._load_config(),
+            output=self._app._output_dir(),
+        )
+        if ok:
+            self._queue_feedback.configure(
+                text=f"Reset {item_id} to pending (ready for next tick) ✓", text_color="#34d399"
+            )
+            self._refresh_queue_tab(only_if_changed=False)
+            self._app._refresh_tiktok_badge()
+
+    def _on_item_remove(self, item_id: str) -> None:
+        ok = scheduler.remove_queue_entry(
+            self._app._workspace_dir(),
+            item_id,
+            cfg=self._app._load_config(),
+            output=self._app._output_dir(),
+        )
+        if ok:
+            self._queue_feedback.configure(
+                text=f"Removed {item_id} from schedule ✓", text_color="#94a3b8"
+            )
+            self._refresh_queue_tab(only_if_changed=False)
+            self._app._refresh_tiktok_badge()
+
+    def _on_toggle_auto_clean_batch(self) -> None:
+        enabled = bool(self._auto_clean_batch_var.get())
+        try:
+            cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            maint = cfg.setdefault("maintenance", {})
+            maint["auto_clean_batch_cache"] = enabled
+            maint.setdefault("keep_batch_days", 7)
+            CONFIG_PATH.write_text(
+                json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+            state_txt = "enabled" if enabled else "disabled"
+            self._queue_feedback.configure(
+                text=f"Auto-clean batch cache {state_txt} in config.json ✓", text_color="#34d399"
+            )
+            self._app._append_log(
+                f"[gui] Updated config.json -> maintenance.auto_clean_batch_cache = {enabled}\n"
+            )
+        except Exception as exc:
+            self._queue_feedback.configure(text=f"Config error: {exc}", text_color="#f87171")
+
+    def _on_clean_batch_cache(self) -> None:
+        if self._app._proc is not None:
+            self._queue_feedback.configure(
+                text="Cannot clean batch cache while a pipeline process is running.",
+                text_color="#fbbf24",
+            )
+            return
+        cfg = self._app._load_config()
+        ws = self._app._workspace_dir()
+        out = self._app._output_dir()
+        cleaned, freed_b, _ = scheduler.clean_batch_media_caches(ws, cfg, output=out, manual=True)
+        freed_mb = freed_b / (1024 * 1024)
+        if cleaned or freed_b > 0:
+            msg = f"Cleaned {cleaned} batch folder(s) — freed {freed_mb:.1f} MB ✓"
+            self._queue_feedback.configure(text=msg, text_color="#34d399")
+            self._app._append_log(
+                f"[gui] {msg} (transcripts, output/, and TikTok state preserved)\n"
+            )
+        else:
+            self._queue_feedback.configure(
+                text="No heavy batch media caches found to clean.", text_color=TEXT_MUTED
+            )
+        self._app._refresh_source_hint()
+        self._refresh_queue_tab(only_if_changed=False)
 
     def _build_api_tab(self, parent: ctk.CTkFrame) -> None:
         parent.grid_columnconfigure(0, weight=1)
@@ -797,6 +1341,7 @@ class TikTokManagerWindow(ctk.CTkToplevel):
             )
             priv = ", ".join(acc.privacy_options) if acc.privacy_options else "default"
             self._acc_detail.configure(text=f"Connected  |  Allowed privacy: {priv}")
+        self._refresh_queue_tab(only_if_changed=False)
         self._reload_clip_list()
 
     def _reload_clip_list(self) -> None:
@@ -1071,11 +1616,30 @@ class TikTokManagerWindow(ctk.CTkToplevel):
                         )
                 except Exception:
                     pass
+        # Also update any pending queue item for this clip stem so scheduled posts use the edited copy
+        ws = self._app._workspace_dir()
+        target_file = f"{stem}.mp4"
+
+        def _sync_pending_copy(qd: dict) -> None:
+            new_cap = clip_finder.compose_tiktok_caption(c)
+            for e in qd["schedule"]:
+                if e.get("status") == "pending" and e.get("file") == target_file:
+                    e["post_title"] = c["post_title"]
+                    e["description"] = c["description"]
+                    e["hashtags"] = list(c["hashtags"])
+                    e["caption"] = new_cap
+
+        try:
+            tiktok.mutate_queue(ws, _sync_pending_copy, output=out, tcfg=self._app._load_config().get("tiktok", {}))
+        except Exception:
+            pass
+
         caption_len = len(clip_finder.compose_tiktok_caption(c).encode("utf-16-le")) // 2
         self._copy_feedback.configure(
             text=f"Saved {stem}.post.json & .txt ({caption_len}/2200 chars) ✓",
             text_color="#34d399",
         )
+        self._refresh_queue_tab(only_if_changed=False)
 
 
 class AutoClipperApp(ctk.CTk):
@@ -1846,10 +2410,10 @@ class AutoClipperApp(ctk.CTk):
         self._connect_tiktok_btn.grid(row=0, column=2, padx=(10, 0))
         self._action_buttons.append(self._connect_tiktok_btn)
 
-        setup_btn = ctk.CTkButton(
+        self._tiktok_setup_btn = ctk.CTkButton(
             card,
-            text="TikTok Setup & Copy",
-            width=164,
+            text="TikTok Queue & Setup",
+            width=182,
             height=34,
             fg_color=BTN_SECONDARY,
             hover_color=BTN_SECONDARY_HOVER,
@@ -1858,7 +2422,7 @@ class AutoClipperApp(ctk.CTk):
             font=ctk.CTkFont(size=13),
             command=self._open_tiktok_manager,
         )
-        setup_btn.grid(row=0, column=1, padx=6, pady=10)
+        self._tiktok_setup_btn.grid(row=0, column=1, padx=6, pady=10)
 
         mid = ctk.CTkFrame(card, fg_color="transparent")
         mid.grid(row=0, column=2, sticky="w", padx=10, pady=10)
@@ -2103,7 +2667,9 @@ class AutoClipperApp(ctk.CTk):
             self._source_hint_label.configure(text="No cached source.mp4 yet")
 
     def _refresh_tiktok_badge(self) -> None:
-        acc = tiktok.get_account_status(self._workspace_dir(), self._load_config(), verify_remote=False)
+        ws = self._workspace_dir()
+        cfg = self._load_config()
+        acc = tiktok.get_account_status(ws, cfg, verify_remote=False)
         if acc is None:
             self._tiktok_badge.configure(
                 text="  ●  Not connected  ", fg_color="#232938", text_color="#94a3b8"
@@ -2120,6 +2686,18 @@ class AutoClipperApp(ctk.CTk):
             )
             self._connect_tiktok_btn.configure(text="Reconnect TikTok")
 
+        try:
+            qdata = scheduler.get_queue_snapshot(ws, cfg, output=self._output_dir())
+            pend_n = sum(
+                1 for e in qdata.get("schedule", []) if e.get("status") in ("pending", "uploading")
+            )
+            if pend_n > 0:
+                self._tiktok_setup_btn.configure(text=f"TikTok Queue ({pend_n}) & Setup")
+            else:
+                self._tiktok_setup_btn.configure(text="TikTok Queue & Setup")
+        except Exception:
+            self._tiktok_setup_btn.configure(text="TikTok Queue & Setup")
+
     def _open_tiktok_manager(self) -> None:
         if self._tiktok_window is not None and self._tiktok_window.winfo_exists():
             self._tiktok_window.refresh_state()
@@ -2133,6 +2711,13 @@ class AutoClipperApp(ctk.CTk):
             self._append_log("[gui] A process is already running — stop it first.\n")
             return
         cmd = [sys.executable, "-u", str(MAIN_SCRIPT), "--tiktok-connect", "--config", str(CONFIG_PATH)]
+        self._launch_subprocess(cmd, is_preview=False)
+
+    def start_queue_command(self, extra_flags: list[str]) -> None:
+        if self._proc is not None:
+            self._append_log("[gui] A process is already running — stop it first.\n")
+            return
+        cmd = [sys.executable, "-u", str(MAIN_SCRIPT), *extra_flags, "--config", str(CONFIG_PATH)]
         self._launch_subprocess(cmd, is_preview=False)
 
     def _start_tiktok_dry_run(self) -> None:

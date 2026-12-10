@@ -196,6 +196,11 @@
     "x264_crf": 20,
     "audio_bitrate": "192k"
   },
+  "maintenance": {
+    "_note": "Automatic cleanup of heavy source media (source.mp4, audio.wav, temp_clip_*.mp4) inside workspace/batch/<id>/ after all clips from that video finish publishing. Never touches output/, tiktok_auth.json, or tiktok_queue.json.",
+    "auto_clean_batch_cache": false,
+    "keep_batch_days": 7
+  },
   "tiktok": {
     "_note": "TikTok Content Posting API v2 (https://developers.tiktok.com/). Add Login Kit + Content Posting API (scopes: user.info.basic, video.publish, video.upload). OAuth tokens are stored locally in workspace/tiktok_auth.json.",
     "client_key": "sbawrjp3vbtztfigid",

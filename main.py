@@ -6,12 +6,14 @@ import hashlib
 import json
 import re
 import sys
+import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import clip_finder
 import downloader
 import renderer
+import scheduler
 import tiktok
 import transcriber
 from reframer import LAYOUTS, preview_smart_split, preview_split, resolve_split_boxes
@@ -109,6 +111,22 @@ def build_parser() -> argparse.ArgumentParser:
                    help="TikTok privacy level for Direct Post (default: tiktok.privacy_level in config.json)")
     p.add_argument("--dry-run-tiktok", action="store_true",
                    help="Preview the TikTok publish schedule, titles, descriptions and hashtags without uploading")
+    p.add_argument("--blocking-publish", action="store_true",
+                   help="Keep foreground time.sleep() loop for TikTok scheduled posts instead of non-blocking background queue")
+    p.add_argument("--queue-tick", action="store_true",
+                   help="Process at most 1 due pending clip in workspace/tiktok_queue.json and exit (background worker entry)")
+    p.add_argument("--queue-publish-now", metavar="ITEM_ID",
+                   help="Immediately upload a specific queued item ID from workspace/tiktok_queue.json and exit")
+    p.add_argument("--queue-status", action="store_true",
+                   help="Show persistent TikTok publish queue, history, and systemd --user timer status, then exit")
+    p.add_argument("--queue-clear-failed", action="store_true",
+                   help="Remove failed/cancelled entries from workspace/tiktok_queue.json and exit")
+    p.add_argument("--install-scheduler", action="store_true",
+                   help="Install and enable the Linux systemd --user background timer (auto-clipper-scheduler.timer) and exit")
+    p.add_argument("--uninstall-scheduler", action="store_true",
+                   help="Disable and remove the Linux systemd --user background timer and exit")
+    p.add_argument("--clean-cache", action="store_true",
+                   help="Delete heavy batch media caches (source.mp4, audio.wav, temp_clip_*.mp4) safely and exit")
     p.add_argument("--force", action="store_true",
                    help="Redo steps even if their output already exists (with --step find: regenerate clips.json)")
     p.add_argument("--config", default=str(ROOT / "config.json"), help="Path to config.json")
@@ -268,6 +286,50 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.tiktok_connect:
         tiktok.connect_account(workspace, cfg)
         return 0
+
+    if args.install_scheduler:
+        scheduler.install_systemd_scheduler(project_root=ROOT, config_path=cfg_path)
+        return 0
+
+    if args.uninstall_scheduler:
+        scheduler.uninstall_systemd_scheduler()
+        return 0
+
+    if args.clean_cache:
+        cleaned, freed_b, names = scheduler.clean_batch_media_caches(workspace, cfg, output=output, manual=True)
+        freed_mb = freed_b / (1024 * 1024)
+        if cleaned or freed_b > 0:
+            detail = f" ({', '.join(names)})" if names else ""
+            print(
+                f"[scheduler] cleaned heavy media cache in {cleaned} batch folder(s){detail} — "
+                f"reclaimed {freed_mb:.1f} MB (transcripts, output/, and TikTok state preserved)"
+            )
+        else:
+            print("[scheduler] no heavy batch media cache files found to clean")
+        return 0
+
+    if args.queue_clear_failed:
+        removed = scheduler.clear_failed_entries(workspace, cfg, output=output)
+        print(f"[scheduler] removed {removed} failed/cancelled entry/entries from {tiktok.QUEUE_FILENAME}")
+        return 0
+
+    if args.queue_status:
+        scheduler.print_queue_status(workspace, cfg, output=output)
+        return 0
+
+    if args.queue_publish_now:
+        res = scheduler.run_queue_tick(
+            workspace,
+            cfg,
+            output=output,
+            target_id=args.queue_publish_now.strip(),
+            ignore_schedule_for_target=True,
+        )
+        return 1 if res.status == "failed" else 0
+
+    if args.queue_tick:
+        res = scheduler.run_queue_tick(workspace, cfg, output=output)
+        return 1 if res.status == "failed" else 0
 
     publish_interval: float | None = None
     if args.publish_every is not None:
@@ -431,25 +493,116 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 
     if want_publish:
         render_cap = args.max_clips if not only else None
+        ok = _execute_publish(
+            args=args,
+            workspace=workspace,
+            output=output,
+            cfg=cfg,
+            publish_interval=publish_interval,
+            only=only,
+            max_clips=render_cap,
+            label_noun="clip(s)",
+        )
+        if not ok:
+            return 1
+    return 0
+
+
+def _execute_publish(
+    *,
+    args: argparse.Namespace,
+    workspace: Path,
+    output: Path,
+    cfg: dict,
+    publish_interval: float | None,
+    only: set[int] | None = None,
+    max_clips: int | None = None,
+    mp4_paths: list[Path] | None = None,
+    batch_sources: list[tuple[Path, str]] | None = None,
+    label_noun: str = "clip(s)",
+) -> bool:
+    """Enqueue clips into persistent background queue (+ immediate tick if due) or block if --blocking-publish."""
+    if args.dry_run_tiktok:
+        entries, _ = tiktok.enqueue_clips(
+            workspace,
+            output,
+            cfg,
+            interval_minutes=publish_interval,
+            only=only,
+            max_clips=max_clips,
+            post_mode=args.tiktok_mode,
+            privacy_level=args.tiktok_privacy,
+            force=args.force,
+            dry_run=True,
+            lang=args.lang,
+            mp4_paths=mp4_paths,
+            batch_sources=batch_sources,
+        )
+        print(f"\n[main] scheduled (dry-run) {len(entries)} {label_noun} on TikTok")
+        return True
+
+    if args.blocking_publish:
         published, pub_failed = tiktok.publish_clips(
             workspace,
             output,
             cfg,
             interval_minutes=publish_interval,
             only=only,
-            max_clips=render_cap,
+            max_clips=max_clips,
             post_mode=args.tiktok_mode,
             privacy_level=args.tiktok_privacy,
             force=args.force,
-            dry_run=args.dry_run_tiktok,
+            dry_run=False,
             lang=args.lang,
+            mp4_paths=mp4_paths,
+            batch_sources=batch_sources,
         )
-        action_word = "scheduled (dry-run)" if args.dry_run_tiktok else "published"
-        print(f"\n[main] {action_word} {len(published)} clip(s) on TikTok")
+        print(f"\n[main] published {len(published)} {label_noun} on TikTok")
         if pub_failed:
             print(f"[main] {len(pub_failed)} clip(s) failed to publish: {', '.join(pub_failed)}")
-            return 1
-    return 0
+            return False
+        return True
+
+    entries, _ = tiktok.enqueue_clips(
+        workspace,
+        output,
+        cfg,
+        interval_minutes=publish_interval,
+        only=only,
+        max_clips=max_clips,
+        post_mode=args.tiktok_mode,
+        privacy_level=args.tiktok_privacy,
+        force=args.force,
+        dry_run=False,
+        lang=args.lang,
+        mp4_paths=mp4_paths,
+        batch_sources=batch_sources,
+    )
+    print(f"\n[main] enqueued {len(entries)} {label_noun} into persistent TikTok queue")
+    now = time.time()
+    has_due_now = any(float(e.get("scheduled_epoch", 0)) <= now + 2.0 for e in entries)
+    has_future = any(float(e.get("scheduled_epoch", 0)) > now + 2.0 for e in entries)
+
+    ok = True
+    if has_due_now:
+        tick_res = scheduler.run_queue_tick(workspace, cfg, output=output)
+        if tick_res.status == "failed":
+            ok = False
+
+    if has_future:
+        sys_st = scheduler.get_systemd_scheduler_status()
+        if sys_st["active"]:
+            print(
+                f"[main] remaining scheduled clip(s) will be published automatically in the background "
+                f"by {scheduler.SYSTEMD_TIMER_NAME}"
+            )
+        else:
+            print(
+                "[main] note: background systemd timer is currently inactive — run "
+                "'./venv/bin/python main.py --install-scheduler' (or enable it in GUI -> TikTok Setup) "
+                "so future queued clips publish automatically"
+            )
+    return ok
 
 
 def _run_batch(
@@ -624,45 +777,33 @@ def _run_batch(
         try:
             if "render" in steps:
                 if all_rendered_mp4s:
-                    published, pub_failed = tiktok.publish_clips(
-                        workspace,
-                        output,
-                        cfg,
-                        interval_minutes=publish_interval,
-                        post_mode=args.tiktok_mode,
-                        privacy_level=args.tiktok_privacy,
-                        force=args.force,
-                        dry_run=args.dry_run_tiktok,
-                        lang=args.lang,
+                    pub_ok = _execute_publish(
+                        args=args,
+                        workspace=workspace,
+                        output=output,
+                        cfg=cfg,
+                        publish_interval=publish_interval,
                         mp4_paths=all_rendered_mp4s,
+                        label_noun="batch clip(s)",
                     )
-                    action_word = "scheduled (dry-run)" if args.dry_run_tiktok else "published"
-                    print(f"\n[main] {action_word} {len(published)} batch clip(s) on TikTok")
-                    if pub_failed:
+                    if not pub_ok:
                         any_error = True
-                        print(f"[main] {len(pub_failed)} clip(s) failed to publish: {', '.join(pub_failed)}")
                 else:
                     print("\n[main] no clips were rendered across the batch — skipping TikTok publish")
             else:
-                published, pub_failed = tiktok.publish_clips(
-                    workspace,
-                    output,
-                    cfg,
-                    interval_minutes=publish_interval,
+                pub_ok = _execute_publish(
+                    args=args,
+                    workspace=workspace,
+                    output=output,
+                    cfg=cfg,
+                    publish_interval=publish_interval,
                     only=only,
                     max_clips=render_cap,
-                    post_mode=args.tiktok_mode,
-                    privacy_level=args.tiktok_privacy,
-                    force=args.force,
-                    dry_run=args.dry_run_tiktok,
-                    lang=args.lang,
                     batch_sources=batch_sources,
+                    label_noun="batch clip(s)",
                 )
-                action_word = "scheduled (dry-run)" if args.dry_run_tiktok else "published"
-                print(f"\n[main] {action_word} {len(published)} batch clip(s) on TikTok")
-                if pub_failed:
+                if not pub_ok:
                     any_error = True
-                    print(f"[main] {len(pub_failed)} clip(s) failed to publish: {', '.join(pub_failed)}")
         except Exception as exc:
             any_error = True
             print(f"\n[main] TikTok batch publish error: {exc}")
