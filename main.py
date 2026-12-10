@@ -110,6 +110,14 @@ def build_parser() -> argparse.ArgumentParser:
                                   "(smart_split preview samples the first number)")
     p.add_argument("--no-cover", action="store_true",
                    help="Skip personalized cover image generation and MP4 attached_pic embedding during render")
+    p.add_argument("--no-loudnorm", action="store_true",
+                   help="Disable EBU R128 loudness normalization during render for this run")
+    p.add_argument("--target-lufs", type=float, default=None,
+                   help="Override target integrated loudness in LUFS (e.g. -14.0, -16.0)")
+    p.add_argument("--cut-silences", action="store_true",
+                   help="Enable frame-accurate internal dead-silence jump-cutting during render")
+    p.add_argument("--no-cut-silences", action="store_true",
+                   help="Disable internal dead-silence jump-cutting even if enabled in config.json")
     p.add_argument("--tiktok-connect", action="store_true",
                    help="Authorize a TikTok account via browser OAuth 2.0 + PKCE and exit")
     p.add_argument("--tiktok-status", action="store_true",
@@ -279,6 +287,18 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     output = out_raw if out_raw.is_absolute() else (ROOT / out_raw)
     workspace.mkdir(parents=True, exist_ok=True)
     source = workspace / "source.mp4"
+
+    # Apply CLI audio mastering overrides in-memory only (never mutates config.json)
+    if args.no_loudnorm:
+        cfg.setdefault("audio", {})["normalize"] = False
+    if args.target_lufs is not None:
+        cfg.setdefault("audio", {})["target_lufs"] = float(args.target_lufs)
+    if args.cut_silences and args.no_cut_silences:
+        parser.error("Cannot combine --cut-silences with --no-cut-silences")
+    if args.cut_silences:
+        cfg.setdefault("audio", {})["cut_silences"] = True
+    elif args.no_cut_silences:
+        cfg.setdefault("audio", {})["cut_silences"] = False
 
     # Apply CLI LLM overrides in-memory only (never mutates config.json)
     if args.llm_provider:

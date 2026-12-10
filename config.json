@@ -209,6 +209,20 @@
     "x264_crf": 20,
     "audio_bitrate": "192k"
   },
+  "audio": {
+    "_note": "Social broadcast audio mastering (-14 LUFS) and optional internal dead-silence jump-cutting.",
+    "normalize": true,
+    "target_lufs": -14.0,
+    "true_peak_db": -1.5,
+    "lra": 11.0,
+    "two_pass_loudnorm": true,
+    "highpass_hz": 75,
+    "cut_silences": false,
+    "silence_threshold_db": -35.0,
+    "min_silence_seconds": 0.65,
+    "silence_pad_seconds": 0.12,
+    "cut_fade_ms": 12
+  },
   "maintenance": {
     "_note": "Automatic cleanup of heavy source media (source.mp4, audio.wav, temp_clip_*.mp4) inside workspace/batch/<id>/ after all clips from that video finish publishing. Never touches output/, tiktok_auth.json, or tiktok_queue.json.",
     "auto_clean_batch_cache": false,

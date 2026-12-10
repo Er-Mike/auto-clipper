@@ -4056,6 +4056,7 @@ class AutoClipperApp(ctk.CTk):
         whisper_cfg = cfg.get("whisper", {})
         clips_cfg = cfg.get("clips", {})
         tiktok_cfg = cfg.get("tiktok", {})
+        audio_cfg = cfg.get("audio", {})
         current_whisper_model = str(whisper_cfg.get("model", "small.en"))
         current_lang = str(whisper_cfg.get("language", "en"))
         if current_lang not in LANGUAGE_OPTIONS:
@@ -4095,6 +4096,8 @@ class AutoClipperApp(ctk.CTk):
         self.auto_post_tiktok_var = tk.BooleanVar(
             value=bool(tiktok_cfg.get("auto_post_after_render", False))
         )
+        self.normalize_audio_var = tk.BooleanVar(value=bool(audio_cfg.get("normalize", True)))
+        self.cut_silences_var = tk.BooleanVar(value=bool(audio_cfg.get("cut_silences", False)))
         self.pause_for_review_var = tk.BooleanVar(value=False)
 
         self._build_ui(model_choices, default_max_clips)
@@ -4563,7 +4566,7 @@ class AutoClipperApp(ctk.CTk):
             label="Language",
             variable=self.lang_var,
             values=LANGUAGE_OPTIONS,
-            bottom_pad=12,
+            bottom_pad=6,
         )
         self._make_entry(
             card,
@@ -4573,8 +4576,42 @@ class AutoClipperApp(ctk.CTk):
             label="Only Clips (--only, optional)",
             variable=self.only_var,
             placeholder="Leave empty for all, or e.g. 1,2 or 2-4",
-            bottom_pad=12,
+            bottom_pad=6,
         )
+
+        # Row 4: Broadcast Audio Mastering toggles
+        audio_row = ctk.CTkFrame(card, fg_color="transparent")
+        audio_row.grid(row=4, column=0, columnspan=4, sticky="ew", padx=14, pady=(2, 10))
+        ctk.CTkLabel(
+            audio_row,
+            text="AUDIO MASTERING:",
+            text_color=TEXT_MUTED,
+            font=ctk.CTkFont(size=11, weight="bold"),
+        ).grid(row=0, column=0, sticky="w", padx=(0, 12))
+        ctk.CTkCheckBox(
+            audio_row,
+            text="Normalize Audio (-14 LUFS, 2-pass loudnorm)",
+            variable=self.normalize_audio_var,
+            checkbox_width=18,
+            checkbox_height=18,
+            border_color=BORDER_INPUT,
+            fg_color=BTN_TEAL,
+            hover_color=BTN_TEAL_HOVER,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(size=12),
+        ).grid(row=0, column=1, sticky="w", padx=(0, 20))
+        ctk.CTkCheckBox(
+            audio_row,
+            text="Cut Dead Silences (frame-accurate jump-cut)",
+            variable=self.cut_silences_var,
+            checkbox_width=18,
+            checkbox_height=18,
+            border_color=BORDER_INPUT,
+            fg_color=BTN_REVIEW,
+            hover_color=BTN_REVIEW_HOVER,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(size=12),
+        ).grid(row=0, column=2, sticky="w")
         self._sync_count_mode_ui()
 
     def _current_count_mode(self) -> str:
@@ -5493,6 +5530,12 @@ class AutoClipperApp(ctk.CTk):
 
         if only_raw:
             cmd.extend(["--only", only_raw])
+        if not self.normalize_audio_var.get():
+            cmd.append("--no-loudnorm")
+        if self.cut_silences_var.get():
+            cmd.append("--cut-silences")
+        else:
+            cmd.append("--no-cut-silences")
         use_force = self.force_var.get() if force_override is None else force_override
         if use_force:
             cmd.append("--force")

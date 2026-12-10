@@ -8,6 +8,7 @@ import json
 import re
 from pathlib import Path
 
+import audio_master
 import llm_client
 from clip_finder import (
     clip_bounds,
@@ -48,17 +49,27 @@ def _clean(word: str, upper: bool) -> str:
 
 
 # ----------------------------------------------------------------------------- words -> chunks
-def clip_words(words: list[dict], starts: list[float], t0: float, t1: float, upper: bool) -> list[dict]:
-    """Words inside [t0, t1] with times relative to the clip start (strictly increasing, never negative)."""
+def clip_words(words: list[dict], starts: list[float], t0: float, t1: float, upper: bool,
+               timeline: audio_master.TimelineMap | None = None) -> list[dict]:
+    """Words inside [t0, t1] with times relative to the output clip start (strictly increasing, never negative)."""
     out, prev = [], -MIN_STEP
+    use_map = timeline is not None and timeline.is_cut
     for w in words[bisect.bisect_left(starts, t0 - 0.05):bisect.bisect_left(starts, t1)]:
         if w["end"] <= t0:
             continue
         text = _clean(w["word"], upper)
         if not text:
             continue
-        start = max(w["start"] - t0, 0.0, prev + MIN_STEP)
-        end = max(min(w["end"], t1) - t0, start + 0.06)
+        if use_map:
+            mapped = timeline.map_word_interval(w["start"], w["end"])
+            if mapped is None:
+                continue
+            raw_start, raw_end = mapped
+            start = max(raw_start, 0.0, prev + MIN_STEP)
+            end = max(min(raw_end, timeline.output_duration), start + 0.06)
+        else:
+            start = max(w["start"] - t0, 0.0, prev + MIN_STEP)
+            end = max(min(w["end"], t1) - t0, start + 0.06)
         out.append({"text": text, "start": start, "end": end})
         prev = start
     return out
@@ -138,12 +149,13 @@ def build_ass(chunks: list[list[dict]], duration: float, layout: str, cfg: dict)
 
 
 def write_ass(path: Path, words: list[dict], starts: list[float], t0: float, t1: float,
-              layout: str, cfg: dict) -> int:
+              layout: str, cfg: dict, timeline: audio_master.TimelineMap | None = None) -> int:
     """Write the subtitle file for one clip window; returns the number of words it contains."""
     scfg = cfg["subtitles"]
-    clip_ws = clip_words(words, starts, t0, t1, bool(scfg.get("uppercase", True)))
+    clip_ws = clip_words(words, starts, t0, t1, bool(scfg.get("uppercase", True)), timeline=timeline)
+    out_dur = timeline.output_duration if (timeline is not None and timeline.is_cut) else (t1 - t0)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(build_ass(group_words(clip_ws, scfg), t1 - t0, layout, cfg), encoding="utf-8")
+    path.write_text(build_ass(group_words(clip_ws, scfg), out_dur, layout, cfg), encoding="utf-8")
     return len(clip_ws)
 
 
@@ -248,13 +260,14 @@ def render_all(workspace: Path, output: Path, cfg: dict, layout: str, split_pres
         t0, t1 = clip_bounds(clip, cfg)
         print(f"\n[render] clip {i}/{len(clips)}: {stem}  ({clip['start']} -> {clip['end']}, layout={layout})")
         try:
+            timeline = audio_master.plan_clip_timeline(source, t0, t1, cfg, words=words)
             ass = subs_dir / f"{stem}.ass"
-            n_words = write_ass(ass, words, starts, t0, t1, layout, cfg)
+            n_words = write_ass(ass, words, starts, t0, t1, layout, cfg, timeline=timeline)
             if n_words == 0:
                 print("[render] warning: no words fall inside this clip, rendering without visible subtitles")
             out = output / f"{stem}.mp4"
             render_clip(source, t0, t1, layout, out, cfg, workspace, ass_path=ass, clip_id=f"{i:02d}",
-                        split_preset=split_preset)
+                        split_preset=split_preset, timeline=timeline)
             if want_covers:
                 try:
                     generate_cover(source, clip, output, stem, layout, cfg, words, profile=profile,

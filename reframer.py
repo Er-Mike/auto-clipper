@@ -28,6 +28,8 @@ from fractions import Fraction
 from functools import lru_cache
 from pathlib import Path
 
+import audio_master
+
 try:
     import cv2
     import numpy as np
@@ -959,11 +961,20 @@ def preview_smart_split(source: Path, workspace: Path, cfg: dict, preset: str | 
 
 
 # ----------------------------------------------------------------------------- encoding passes
-def precut(source: Path, start: float, end: float, out: Path, enc: str, cfg: dict) -> None:
-    """Accurate trim into a high-quality intermediate (input-side -ss + re-encode is frame-accurate)."""
-    cmd = [*FFMPEG, "-ss", f"{start:.3f}", "-t", f"{end - start:.3f}", "-i", str(source),
-           "-map", "0:v:0", "-map", "0:a:0?",
-           *_video_args(enc, cfg["encode"], high_quality=True), *_audio_args(cfg["encode"], "256k"), str(out)]
+def precut(source: Path, start: float, end: float, out: Path, enc: str, cfg: dict,
+           timeline: audio_master.TimelineMap | None = None) -> None:
+    """Accurate trim into a high-quality intermediate (input-side -ss + re-encode is frame-accurate).
+    When `timeline` has jump-cuts, applies synchronized trim+atrim+afade+concat directly during pre-cut."""
+    cmd = [*FFMPEG, "-ss", f"{start:.3f}", "-t", f"{end - start:.3f}", "-i", str(source)]
+    if timeline is not None and timeline.is_cut and audio_master.probe_has_audio(source):
+        fade_ms = float(audio_master.audio_cfg(cfg).get("cut_fade_ms", 12))
+        jc_graph = audio_master.build_jumpcut_av_filtergraph(
+            timeline, cut_fade_ms=fade_ms, v_in="0:v:0", a_in="0:a:0", v_out="vcut", a_out="acut"
+        )
+        cmd.extend(["-filter_complex", jc_graph, "-map", "[vcut]", "-map", "[acut]"])
+    else:
+        cmd.extend(["-map", "0:v:0", "-map", "0:a:0?"])
+    cmd.extend([*_video_args(enc, cfg["encode"], high_quality=True), *_audio_args(cfg["encode"], "256k"), str(out)])
     try:
         _run(cmd)
     except RuntimeError:
@@ -972,11 +983,34 @@ def precut(source: Path, start: float, end: float, out: Path, enc: str, cfg: dic
 
 
 def _encode_filtergraph(source: Path, start: float, duration: float, graph: str, out: Path,
-                        sub_name: str | None, cwd: Path | None, enc: str, cfg: dict) -> None:
+                        sub_name: str | None, cwd: Path | None, enc: str, cfg: dict,
+                        timeline: audio_master.TimelineMap | None = None,
+                        audio_filter: str | None = None) -> None:
     tail = "format=yuv420p" if not sub_name else f"ass={sub_name},format=yuv420p"
+    has_cut = timeline is not None and timeline.is_cut and audio_master.probe_has_audio(source)
+    if has_cut:
+        fade_ms = float(audio_master.audio_cfg(cfg).get("cut_fade_ms", 12))
+        jc_graph = audio_master.build_jumpcut_av_filtergraph(
+            timeline, cut_fade_ms=fade_ms, v_in="0:v:0", a_in="0:a:0", v_out="vcut", a_out="acut"
+        )
+        layout_graph = graph.replace("[0:v]", "[vcut]")
+        if audio_filter:
+            fc = f"{jc_graph};{layout_graph};[vbase]{tail}[vout];[acut]{audio_filter}[aout]"
+            a_map = ["-map", "[aout]"]
+        else:
+            fc = f"{jc_graph};{layout_graph};[vbase]{tail}[vout]"
+            a_map = ["-map", "[acut]"]
+    else:
+        if audio_filter:
+            fc = f"{graph};[vbase]{tail}[vout];[0:a:0]{audio_filter}[aout]"
+            a_map = ["-map", "[aout]"]
+        else:
+            fc = f"{graph};[vbase]{tail}[vout]"
+            a_map = ["-map", "0:a:0?"]
+
     cmd = [*FFMPEG, "-ss", f"{start:.3f}", "-t", f"{duration:.3f}", "-i", str(source),
-           "-filter_complex", f"{graph};[vbase]{tail}[vout]",
-           "-map", "[vout]", "-map", "0:a:0?",
+           "-filter_complex", fc,
+           "-map", "[vout]", *a_map,
            *_video_args(enc, cfg["encode"]), *_audio_args(cfg["encode"]),
            "-movflags", "+faststart", str(out)]
     try:
@@ -987,17 +1021,19 @@ def _encode_filtergraph(source: Path, start: float, duration: float, graph: str,
 
 
 def _encode_piped(clip: Path, compose, size: tuple[int, int], fps_str: str, out: Path,
-                  sub_name: str | None, cwd: Path | None, enc: str, cfg: dict) -> None:
+                  sub_name: str | None, cwd: Path | None, enc: str, cfg: dict,
+                  audio_filter: str | None = None) -> None:
     """Pass 2: compose(i, frame) -> BGR frame of `size`; frames are piped as raw BGR24 into ffmpeg, audio comes
     straight from the pre-cut clip, subtitles are burned in the same encode."""
     ow, oh = size
     vf = "setsar=1,format=yuv420p" if not sub_name else f"setsar=1,ass={sub_name},format=yuv420p"
+    af_args = ["-af", audio_filter] if audio_filter else []
     cmd = [*FFMPEG,
            "-f", "rawvideo", "-pixel_format", "bgr24", "-video_size", f"{ow}x{oh}",
            "-framerate", fps_str, "-i", "pipe:0",
            "-i", str(clip),
            "-map", "0:v:0", "-map", "1:a:0?",
-           "-vf", vf, *_video_args(enc, cfg["encode"]), *_audio_args(cfg["encode"]),
+           "-vf", vf, *af_args, *_video_args(enc, cfg["encode"]), *_audio_args(cfg["encode"]),
            "-shortest", "-movflags", "+faststart", str(out)]
     log = tempfile.TemporaryFile()
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log, cwd=cwd)
@@ -1039,25 +1075,29 @@ def _encode_piped(clip: Path, compose, size: tuple[int, int], fps_str: str, out:
 
 def _render_smart_face(source: Path, start: float, end: float, out: Path, sub_name: str | None,
                        cwd: Path | None, enc: str, cfg: dict, workspace: Path, clip_id: str,
-                       tmp_files: list[Path]) -> None:
+                       tmp_files: list[Path],
+                       timeline: audio_master.TimelineMap | None = None) -> None:
     _require_cv()
     temp = workspace / f"temp_clip_{clip_id}.mp4"
     tmp_files.append(temp)
     print(f"[reframe] pre-cutting {end - start:.1f}s segment")
-    _with_fallback(enc, lambda e: precut(source, start, end, temp, e, cfg))
+    _with_fallback(enc, lambda e: precut(source, start, end, temp, e, cfg, timeline=timeline))
 
     info = probe(temp)
     rcfg = cfg["reframe"]
     geom = build_geom(info.width, info.height, rcfg["output_width"], rcfg["output_height"])
     xs = _analyze_faces(temp, geom, info.fps, rcfg["smart_face"])
+    audio_filter = audio_master.build_audio_master_filter(temp, cfg, already_cut=True)
     compose = lambda i, frame: _render_frame(frame, geom, xs[min(i, len(xs) - 1)])
     _with_fallback(enc, lambda e: _encode_piped(
-        temp, compose, (geom.out_w, geom.out_h), info.fps_str, out, sub_name, cwd, e, cfg))
+        temp, compose, (geom.out_w, geom.out_h), info.fps_str, out, sub_name, cwd, e, cfg,
+        audio_filter=audio_filter))
 
 
 def _render_smart_split(source: Path, start: float, end: float, out: Path, sub_name: str | None,
                         cwd: Path | None, enc: str, cfg: dict, workspace: Path, clip_id: str,
-                        tmp_files: list[Path], split_preset: str | None) -> None:
+                        tmp_files: list[Path], split_preset: str | None,
+                        timeline: audio_master.TimelineMap | None = None) -> None:
     _require_cv()
     rcfg = cfg["reframe"]
     fallback = rcfg["smart_split"].get("fallback_layout", "blur_bg")
@@ -1068,15 +1108,17 @@ def _render_smart_split(source: Path, start: float, end: float, out: Path, sub_n
     temp = workspace / f"temp_clip_{clip_id}.mp4"
     tmp_files.append(temp)
     print(f"[reframe] pre-cutting {end - start:.1f}s segment")
-    _with_fallback(enc, lambda e: precut(source, start, end, temp, e, cfg))
+    _with_fallback(enc, lambda e: precut(source, start, end, temp, e, cfg, timeline=timeline))
 
     info = probe(temp)
     geom = build_geom(info.width, info.height, rcfg["output_width"], rcfg["output_height"])
     shots = analyze_shots(temp, info, geom, cfg, hint)
     _print_shots(shots, info.fps)
+    audio_filter = audio_master.build_audio_master_filter(temp, cfg, already_cut=True)
     composer = SplitComposer(shots, geom, cfg)
     _with_fallback(enc, lambda e: _encode_piped(
-        temp, composer, (geom.out_w, geom.out_h), info.fps_str, out, sub_name, cwd, e, cfg))
+        temp, composer, (geom.out_w, geom.out_h), info.fps_str, out, sub_name, cwd, e, cfg,
+        audio_filter=audio_filter))
 
 
 # ----------------------------------------------------------------------------- subtitles + public API
@@ -1099,7 +1141,8 @@ def _prepare_subs(ass_path: Path | None, clip_id: str, tmp_files: list[Path]):
 
 def render_clip(source: Path, start: float, end: float, layout: str, out_path: Path, cfg: dict,
                 workspace: Path, ass_path: Path | None = None, clip_id: str | int = "0",
-                split_preset: str | None = None) -> Path:
+                split_preset: str | None = None,
+                timeline: audio_master.TimelineMap | None = None) -> Path:
     """Reframe source[start:end] to 1080x1920 using `layout`, burn in ass_path (if given), encode to out_path."""
     if layout not in LAYOUTS:
         raise ValueError(f"unknown layout '{layout}' (choose from {', '.join(LAYOUTS)})")
@@ -1115,18 +1158,28 @@ def render_clip(source: Path, start: float, end: float, layout: str, out_path: P
 
     clip_id = re.sub(r"\W", "_", str(clip_id))
     enc = pick_encoder(cfg)
+    active_timeline = timeline if timeline is not None else audio_master.plan_clip_timeline(source, start, end, cfg)
     tmp_files: list[Path] = []
     try:
         sub_name, cwd = _prepare_subs(ass_path, clip_id, tmp_files)
         if layout == "smart_face":
-            _render_smart_face(source, start, end, out_path, sub_name, cwd, enc, cfg, workspace, clip_id, tmp_files)
+            _render_smart_face(
+                source, start, end, out_path, sub_name, cwd, enc, cfg, workspace, clip_id, tmp_files,
+                timeline=active_timeline,
+            )
         elif layout == "smart_split":
-            _render_smart_split(source, start, end, out_path, sub_name, cwd, enc, cfg, workspace, clip_id,
-                                tmp_files, split_preset)
+            _render_smart_split(
+                source, start, end, out_path, sub_name, cwd, enc, cfg, workspace, clip_id,
+                tmp_files, split_preset, timeline=active_timeline,
+            )
         else:
             graph = _layout_graph(layout, cfg, split_preset)
+            audio_filter = audio_master.build_audio_master_filter(
+                source, cfg, start=start, duration=end - start, timeline=active_timeline, already_cut=False
+            )
             _with_fallback(enc, lambda e: _encode_filtergraph(
-                source, start, end - start, graph, out_path, sub_name, cwd, e, cfg))
+                source, start, end - start, graph, out_path, sub_name, cwd, e, cfg,
+                timeline=active_timeline, audio_filter=audio_filter))
     finally:
         for tmp in tmp_files:
             tmp.unlink(missing_ok=True)
