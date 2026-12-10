@@ -177,10 +177,16 @@ def write_post_files(output: Path, stem: str, clip: dict) -> tuple[Path, Path]:
     return txt_path, json_path
 
 
+def _format_stem(index: int, title: str, stem_prefix: str = "") -> str:
+    clean_prefix = stem_prefix.strip().strip("_")
+    return f"{clean_prefix}_{index:02d}_{title}" if clean_prefix else f"{index:02d}_{title}"
+
+
 # ----------------------------------------------------------------------------- batch rendering
 def render_all(workspace: Path, output: Path, cfg: dict, layout: str, split_preset: str | None = None,
                only: set[int] | None = None, make_covers: bool | None = None,
-               max_clips: int | None = None, lang: str | None = None) -> tuple[list[Path], list[str]]:
+               max_clips: int | None = None, lang: str | None = None,
+               stem_prefix: str = "") -> tuple[list[Path], list[str]]:
     """Render all (or --only selected) clips into output/ with burned-in .ass subtitles, covers and post copy."""
     clips_path, words_path = workspace / "clips.json", workspace / "words.json"
     transcript_path = workspace / "transcript.txt"
@@ -227,7 +233,7 @@ def render_all(workspace: Path, output: Path, cfg: dict, layout: str, split_pres
         if only and i not in only:
             continue
         t0, t1 = clip_bounds(clip, cfg)
-        stem = f"{i:02d}_{clip['title']}"
+        stem = _format_stem(i, clip["title"], stem_prefix)
         print(f"\n[render] clip {i}/{len(clips)}: {stem}  ({clip['start']} -> {clip['end']}, layout={layout})")
         try:
             ass = subs_dir / f"{stem}.ass"
@@ -252,7 +258,8 @@ def render_all(workspace: Path, output: Path, cfg: dict, layout: str, split_pres
 
 
 def render_covers(workspace: Path, output: Path, cfg: dict, layout: str, split_preset: str | None = None,
-                  only: set[int] | None = None, max_clips: int | None = None) -> tuple[list[Path], list[str]]:
+                  only: set[int] | None = None, max_clips: int | None = None,
+                  stem_prefix: str = "") -> tuple[list[Path], list[str]]:
     """Generate personalized cover images (and update attached_pic on existing MP4s) without re-encoding video."""
     clips_path, words_path = workspace / "clips.json", workspace / "words.json"
     source = workspace / "source.mp4"
@@ -275,7 +282,7 @@ def render_covers(workspace: Path, output: Path, cfg: dict, layout: str, split_p
     for i, clip in enumerate(clips, 1):
         if only and i not in only:
             continue
-        stem = f"{i:02d}_{clip['title']}"
+        stem = _format_stem(i, clip["title"], stem_prefix)
         mp4 = output / f"{stem}.mp4"
         try:
             cov = generate_cover(source, clip, output, stem, layout, cfg, words, profile=profile,
@@ -289,19 +296,21 @@ def render_covers(workspace: Path, output: Path, cfg: dict, layout: str, split_p
 
 def render_post_copy(workspace: Path, output: Path, cfg: dict, only: set[int] | None = None,
                      max_clips: int | None = None, lang: str | None = None,
-                     variant_seed: int = 0) -> list[Path]:
+                     variant_seed: int = 0, stem_prefix: str = "") -> list[Path]:
     """Regenerate distinct, clip-pertinent title, description and hashtags into clips.json and output/*.post.json."""
     clips = refresh_social_copy(
         workspace, cfg, only=only, max_clips=max_clips, lang=lang, use_ollama=True, variant_seed=variant_seed
     )
     output.mkdir(parents=True, exist_ok=True)
+    clean_prefix = stem_prefix.strip().strip("_")
     written: list[Path] = []
     for i, clip in enumerate(clips, 1):
         if only and i not in only:
             continue
-        stem = f"{i:02d}_{clip['title']}"
+        stem = _format_stem(i, clip["title"], clean_prefix)
         if not (output / f"{stem}.mp4").exists():
-            alt = sorted(output.glob(f"*_{clip['title']}.mp4"))
+            pat = f"{clean_prefix}_*_{clip['title']}.mp4" if clean_prefix else f"*_{clip['title']}.mp4"
+            alt = sorted(output.glob(pat))
             if alt:
                 stem = alt[0].stem
         _, json_path = write_post_files(output, stem, clip)

@@ -64,6 +64,8 @@ TIKTOK_MODE_OPTIONS = list(tiktok.POST_MODES)
 TIKTOK_PRIVACY_OPTIONS = list(tiktok.PRIVACY_LEVELS)
 
 TOKEN_SPLIT_RE = re.compile(r"(\r\n|\n|\r)")
+BATCH_PROGRESS_RE = re.compile(r"\[batch\s+(\d+)/(\d+)\]")
+QUEUE_PLACEHOLDER = "Paste one or more YouTube/Twitch URLs or local video paths (one per line)"
 PROTECTED_WORKSPACE_FILES = frozenset({tiktok.AUTH_FILENAME, tiktok.QUEUE_FILENAME})
 
 # Color palette (obsidian dark theme)
@@ -804,16 +806,19 @@ class TikTokManagerWindow(ctk.CTkToplevel):
         lang = self._app.lang_var.get() or cfg.get("whisper", {}).get("language", "en")
         self._clip_records.clear()
 
-        clips_path = ws / "clips.json"
-        transcript_path = ws / "transcript.txt"
-        if clips_path.exists() and transcript_path.exists():
+        def _load_from_ws(target_ws: Path, stem_prefix: str = "") -> None:
+            c_path = target_ws / "clips.json"
+            t_path = target_ws / "transcript.txt"
+            if not (c_path.exists() and t_path.exists()):
+                return
             try:
-                segs = clip_finder.load_segments(transcript_path)
+                segs = clip_finder.load_segments(t_path)
                 clips = clip_finder.read_clips(
-                    clips_path, segs, cfg.get("clips", {}), tcfg=cfg.get("tiktok", {}), lang=lang
+                    c_path, segs, cfg.get("clips", {}), tcfg=cfg.get("tiktok", {}), lang=lang
                 )
+                clean_pref = stem_prefix.strip().strip("_")
                 for i, c in enumerate(clips, 1):
-                    stem = f"{i:02d}_{c['title']}"
+                    stem = f"{clean_pref}_{i:02d}_{c['title']}" if clean_pref else f"{i:02d}_{c['title']}"
                     post_json = out / f"{stem}.post.json"
                     if post_json.exists():
                         try:
@@ -827,9 +832,73 @@ class TikTokManagerWindow(ctk.CTkToplevel):
                         t for s, e, t in segs
                         if e > clip_finder.parse_hms(c["start"]) and s < clip_finder.parse_hms(c["end"])
                     )
-                    self._clip_records[stem] = {"index": i, "stem": stem, "clip": c, "window_text": w_text}
+                    self._clip_records[stem] = {
+                        "index": i,
+                        "stem": stem,
+                        "clip": c,
+                        "window_text": w_text,
+                        "workspace": target_ws,
+                        "stem_prefix": clean_pref,
+                    }
             except Exception:
                 pass
+
+        # 1. Single-video root workspace clips
+        _load_from_ws(ws, "")
+
+        # 2. Batch per-video workspaces under workspace/batch/<key>/
+        batch_root = ws / "batch"
+        if batch_root.is_dir():
+            batch_entries: list[tuple[int, str, Path, str]] = []
+            for bdir in batch_root.iterdir():
+                if not bdir.is_dir():
+                    continue
+                b_idx = 9999
+                b_pref = ""
+                meta_file = bdir / ".batch_meta.json"
+                if meta_file.exists():
+                    try:
+                        bmeta = json.loads(meta_file.read_text(encoding="utf-8"))
+                        b_idx = int(bmeta.get("batch_index", 9999))
+                        b_pref = str(bmeta.get("stem_prefix", ""))
+                    except (OSError, ValueError, TypeError):
+                        pass
+                batch_entries.append((b_idx, bdir.name, bdir, b_pref))
+            for _, _, bdir, b_pref in sorted(batch_entries, key=lambda x: (x[0], x[1])):
+                if b_pref:
+                    _load_from_ws(bdir, b_pref)
+
+        # 3. Any rendered .post.json sidecars in output/ (including batch-prefixed clips without cached workspace)
+        if out.is_dir():
+            for post_json in sorted(out.glob("*.post.json")):
+                stem = post_json.name.removesuffix(".post.json")
+                if stem in self._clip_records:
+                    continue
+                try:
+                    saved = json.loads(post_json.read_text(encoding="utf-8"))
+                    if not isinstance(saved, dict):
+                        continue
+                    raw_title = str(saved.get("title") or re.sub(r"^(?:v\d+_[a-zA-Z0-9_-]+_)?\d+_", "", stem))
+                    c = {
+                        "title": raw_title,
+                        "start": "00:00:00",
+                        "end": "00:00:30",
+                        "hook": str(saved.get("hook") or raw_title.replace("_", " ")),
+                        "post_title": str(saved.get("post_title") or ""),
+                        "description": str(saved.get("description") or ""),
+                        "hashtags": saved.get("hashtags") or [],
+                    }
+                    clip_finder.enrich_clip_social(c, c["hook"], tcfg=cfg.get("tiktok", {}), lang=lang)
+                    self._clip_records[stem] = {
+                        "index": 0,
+                        "stem": stem,
+                        "clip": c,
+                        "window_text": f"{c['hook']}. {c['post_title']}".strip(),
+                        "workspace": None,
+                        "stem_prefix": "",
+                    }
+                except Exception:
+                    pass
 
         keys = list(self._clip_records.keys())
         if not keys:
@@ -865,11 +934,15 @@ class TikTokManagerWindow(ctk.CTkToplevel):
             return
         self._regen_seed += 1
         cfg = self._app._load_config()
-        ws = self._app._workspace_dir()
+        rec_ws: Path = rec.get("workspace") or self._app._workspace_dir()
         lang = self._app.lang_var.get() or cfg.get("whisper", {}).get("language", "en")
-        transcript_path = ws / "transcript.txt"
-        segs = clip_finder.load_segments(transcript_path) if transcript_path.exists() else None
-        profile = clip_finder.load_audio_profile(ws / "audio.wav", cfg.get("auto", {}))
+        transcript_path = rec_ws / "transcript.txt"
+        segs = clip_finder.load_segments(transcript_path) if (rec.get("workspace") and transcript_path.exists()) else None
+        profile = (
+            clip_finder.load_audio_profile(rec_ws / "audio.wav", cfg.get("auto", {}))
+            if rec.get("workspace")
+            else None
+        )
         tagger = clip_finder.make_tagger(profile, cfg.get("auto", {}))
 
         # Build full batch with sibling clips first so the selected clip gets copy distinct from every sibling
@@ -877,6 +950,8 @@ class TikTokManagerWindow(ctk.CTkToplevel):
         batch = []
         for k in ordered_stems:
             entry = dict(self._clip_records[k]["clip"])
+            entry.setdefault("start", "00:00:00")
+            entry.setdefault("end", "00:00:30")
             if k == stem:
                 entry.pop("post_title", None)
                 entry.pop("description", None)
@@ -908,14 +983,44 @@ class TikTokManagerWindow(ctk.CTkToplevel):
         self._regen_seed += 1
         seed = self._regen_seed
         cfg = self._app._load_config()
-        ws = self._app._workspace_dir()
         out = self._app._output_dir()
         lang = self._app.lang_var.get() or cfg.get("whisper", {}).get("language", "en")
+        ws_targets: list[tuple[Path, str]] = []
+        seen_ws: set[tuple[str, str]] = set()
+        standalone_stems: list[str] = []
+        for stem_k, rec_k in self._clip_records.items():
+            r_ws = rec_k.get("workspace")
+            r_pref = str(rec_k.get("stem_prefix") or "")
+            if r_ws is not None and (r_ws / "clips.json").exists() and (r_ws / "transcript.txt").exists():
+                key = (str(r_ws), r_pref)
+                if key not in seen_ws:
+                    seen_ws.add(key)
+                    ws_targets.append((r_ws, r_pref))
+            else:
+                standalone_stems.append(stem_k)
         self._copy_feedback.configure(text="Generating distinct copy for all clips...", text_color="#60a5fa")
 
         def _worker() -> None:
             try:
-                renderer.render_post_copy(ws, out, cfg, lang=lang, variant_seed=seed)
+                for target_ws, target_pref in ws_targets:
+                    renderer.render_post_copy(
+                        target_ws, out, cfg, lang=lang, variant_seed=seed, stem_prefix=target_pref
+                    )
+                if standalone_stems:
+                    batch = []
+                    for sk in standalone_stems:
+                        rk = self._clip_records[sk]
+                        entry = dict(rk["clip"])
+                        entry.setdefault("start", "00:00:00")
+                        entry.setdefault("end", "00:00:30")
+                        entry["_window_text"] = rk.get("window_text", "")
+                        batch.append(entry)
+                    clip_finder.enrich_clips_social_batch(
+                        batch, None, tcfg=cfg.get("tiktok", {}), lang=lang, overwrite=True, variant_seed=seed
+                    )
+                    out.mkdir(parents=True, exist_ok=True)
+                    for sk, updated_c in zip(standalone_stems, batch):
+                        renderer.write_post_files(out, sk, updated_c)
                 err_msg = ""
             except Exception as exc:
                 err_msg = str(exc)
@@ -949,22 +1054,23 @@ class TikTokManagerWindow(ctk.CTkToplevel):
         c["hashtags"] = clip_finder.normalize_hashtags(self._copy_tags_var.get(), max_tags=12)
         renderer.write_post_files(out, stem, c)
 
-        # Also update clips.json if matching clip title/index exists
-        ws = self._app._workspace_dir()
-        clips_path = ws / "clips.json"
-        if clips_path.exists():
-            try:
-                raw_list = json.loads(clips_path.read_text(encoding="utf-8"))
-                idx = rec["index"] - 1
-                if isinstance(raw_list, list) and 0 <= idx < len(raw_list):
-                    raw_list[idx]["post_title"] = c["post_title"]
-                    raw_list[idx]["description"] = c["description"]
-                    raw_list[idx]["hashtags"] = c["hashtags"]
-                    clips_path.write_text(
-                        json.dumps(raw_list, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-                    )
-            except Exception:
-                pass
+        # Also update clips.json in the clip's workspace (root or batch subfolder) if matching index exists
+        rec_ws: Path | None = rec.get("workspace")
+        if rec_ws is not None and rec.get("index", 0) >= 1:
+            clips_path = rec_ws / "clips.json"
+            if clips_path.exists():
+                try:
+                    raw_list = json.loads(clips_path.read_text(encoding="utf-8"))
+                    idx = int(rec["index"]) - 1
+                    if isinstance(raw_list, list) and 0 <= idx < len(raw_list):
+                        raw_list[idx]["post_title"] = c["post_title"]
+                        raw_list[idx]["description"] = c["description"]
+                        raw_list[idx]["hashtags"] = c["hashtags"]
+                        clips_path.write_text(
+                            json.dumps(raw_list, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+                        )
+                except Exception:
+                    pass
         caption_len = len(clip_finder.compose_tiktok_caption(c).encode("utf-16-le")) // 2
         self._copy_feedback.configure(
             text=f"Saved {stem}.post.json & .txt ({caption_len}/2200 chars) ✓",
@@ -981,8 +1087,8 @@ class AutoClipperApp(ctk.CTk):
         super().__init__(fg_color=BG_ROOT, className="auto-clipper")
 
         self.title("Auto-Clipper")
-        self.geometry("1140x920")
-        self.minsize(940, 760)
+        self.geometry("1140x950")
+        self.minsize(940, 790)
 
         self._icon_photo: tk.PhotoImage | None = None
         self._header_icon: ctk.CTkImage | None = None
@@ -994,6 +1100,8 @@ class AutoClipperApp(ctk.CTk):
         self._is_preview_run = False
         self._event_queue: queue.Queue[tuple[str, object]] = queue.Queue()
         self._at_line_overwrite = False
+        self._batch_log_tail = ""
+        self._queue_placeholder_active = False
         self._preview_window: SplitPreviewWindow | None = None
         self._tiktok_window: TikTokManagerWindow | None = None
         self._copy_feedback_after_id: str | None = None
@@ -1186,15 +1294,22 @@ class AutoClipperApp(ctk.CTk):
         card.grid_columnconfigure(0, weight=1)
 
         top_row = ctk.CTkFrame(card, fg_color="transparent")
-        top_row.grid(row=0, column=0, columnspan=3, sticky="ew", padx=14, pady=(10, 4))
+        top_row.grid(row=0, column=0, columnspan=2, sticky="ew", padx=14, pady=(10, 4))
         top_row.grid_columnconfigure(1, weight=1)
 
         ctk.CTkLabel(
             top_row,
-            text="VIDEO SOURCE",
+            text="VIDEO SOURCE QUEUE",
             text_color=TEXT_MUTED,
             font=ctk.CTkFont(size=11, weight="bold"),
         ).grid(row=0, column=0, sticky="w")
+
+        ctk.CTkLabel(
+            top_row,
+            text="  —  Paste one or more YouTube/Twitch URLs or local video paths (one per line)",
+            text_color=TEXT_DIM,
+            font=ctk.CTkFont(size=11),
+        ).grid(row=0, column=1, sticky="w")
 
         self._source_hint_label = ctk.CTkLabel(
             top_row,
@@ -1202,37 +1317,78 @@ class AutoClipperApp(ctk.CTk):
             text_color=TEXT_DIM,
             font=ctk.CTkFont(size=11),
         )
-        self._source_hint_label.grid(row=0, column=1, sticky="e")
+        self._source_hint_label.grid(row=0, column=2, sticky="e", padx=(8, 10))
 
-        self._url_entry = ctk.CTkEntry(
+        self._queue_count_badge = ctk.CTkLabel(
+            top_row,
+            text="  0 videos  ",
+            corner_radius=10,
+            height=22,
+            padx=8,
+            fg_color="#232938",
+            text_color=TEXT_MUTED,
+            font=ctk.CTkFont(size=11, weight="bold"),
+        )
+        self._queue_count_badge.grid(row=0, column=3, sticky="e")
+
+        self._url_textbox = ctk.CTkTextbox(
             card,
-            textvariable=self.url_var,
-            height=38,
+            height=86,
             fg_color=BG_INPUT,
+            border_width=1,
             border_color=BORDER_INPUT,
             text_color=TEXT_PRIMARY,
-            placeholder_text="Paste YouTube / Twitch URL or select a local video (.mp4, .mkv, .mov)...",
+            corner_radius=8,
+            wrap="none",
             font=ctk.CTkFont(size=13),
         )
-        self._url_entry.grid(row=1, column=0, sticky="ew", padx=(14, 8), pady=(0, 12))
+        self._url_textbox.grid(row=1, column=0, sticky="ew", padx=(14, 10), pady=(0, 12))
+
+        inner_tb = getattr(self._url_textbox, "_textbox", self._url_textbox)
+        inner_tb.bind("<FocusIn>", self._on_queue_focus_in)
+        inner_tb.bind("<FocusOut>", self._on_queue_focus_out)
+        inner_tb.bind("<KeyRelease>", self._on_queue_text_changed)
+        inner_tb.bind("<ButtonRelease-2>", lambda _e: self.after(20, self._update_queue_counter))
+        inner_tb.bind("<<Paste>>", lambda _e: self.after(20, self._update_queue_counter))
+
+        right_col = ctk.CTkFrame(card, fg_color="transparent")
+        right_col.grid(row=1, column=1, sticky="ns", padx=(0, 14), pady=(0, 12))
+
+        btn_row = ctk.CTkFrame(right_col, fg_color="transparent")
+        btn_row.grid(row=0, column=0, sticky="ew", pady=(0, 10))
 
         browse_btn = ctk.CTkButton(
-            card,
-            text="Browse Local File",
-            width=150,
-            height=38,
+            btn_row,
+            text="Add Local File(s)",
+            width=152,
+            height=36,
             fg_color=BTN_SECONDARY,
             hover_color=BTN_SECONDARY_HOVER,
             border_width=1,
             border_color=BORDER_INPUT,
             font=ctk.CTkFont(size=13),
-            command=self._browse_local_file,
+            command=self._browse_local_files,
         )
-        browse_btn.grid(row=1, column=1, padx=4, pady=(0, 12))
+        browse_btn.grid(row=0, column=0, padx=(0, 6))
         self._action_buttons.append(browse_btn)
 
+        clear_btn = ctk.CTkButton(
+            btn_row,
+            text="Clear",
+            width=72,
+            height=36,
+            fg_color=BTN_SECONDARY,
+            hover_color=BTN_SECONDARY_HOVER,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            font=ctk.CTkFont(size=13),
+            command=self._clear_queue,
+        )
+        clear_btn.grid(row=0, column=1)
+        self._action_buttons.append(clear_btn)
+
         self._force_checkbox = ctk.CTkCheckBox(
-            card,
+            right_col,
             text="Force (--force)",
             variable=self.force_var,
             checkbox_width=20,
@@ -1243,7 +1399,116 @@ class AutoClipperApp(ctk.CTk):
             text_color=TEXT_PRIMARY,
             font=ctk.CTkFont(size=13),
         )
-        self._force_checkbox.grid(row=1, column=2, padx=(10, 14), pady=(0, 12))
+        self._force_checkbox.grid(row=1, column=0, sticky="w", padx=2)
+
+        self._show_queue_placeholder()
+        self._update_queue_counter()
+
+    def _show_queue_placeholder(self) -> None:
+        self._queue_placeholder_active = True
+        self._url_textbox.configure(text_color=TEXT_DIM)
+        self._url_textbox.delete("1.0", "end")
+        self._url_textbox.insert("1.0", QUEUE_PLACEHOLDER)
+
+    def _hide_queue_placeholder(self) -> None:
+        if self._queue_placeholder_active:
+            self._queue_placeholder_active = False
+            self._url_textbox.delete("1.0", "end")
+            self._url_textbox.configure(text_color=TEXT_PRIMARY)
+
+    def _on_queue_focus_in(self, _event: tk.Event | None = None) -> None:
+        if self._queue_placeholder_active:
+            self._hide_queue_placeholder()
+
+    def _on_queue_focus_out(self, _event: tk.Event | None = None) -> None:
+        if not self._queue_placeholder_active:
+            raw = self._url_textbox.get("1.0", "end-1c").strip()
+            if not raw:
+                self._show_queue_placeholder()
+        self._update_queue_counter()
+
+    def _on_queue_text_changed(self, _event: tk.Event | None = None) -> None:
+        if self._queue_placeholder_active:
+            current = self._url_textbox.get("1.0", "end-1c")
+            if current != QUEUE_PLACEHOLDER:
+                cleaned = current.replace(QUEUE_PLACEHOLDER, "")
+                self._queue_placeholder_active = False
+                self._url_textbox.configure(text_color=TEXT_PRIMARY)
+                self._url_textbox.delete("1.0", "end")
+                if cleaned:
+                    self._url_textbox.insert("1.0", cleaned)
+        self._update_queue_counter()
+
+    def get_queued_sources(self) -> list[str]:
+        """Return ordered, deduplicated video URLs/local file paths from the Multi-Video Queue box."""
+        if self._queue_placeholder_active:
+            return []
+        raw_text = self._url_textbox.get("1.0", "end-1c")
+        sources: list[str] = []
+        seen: set[str] = set()
+        for line in raw_text.splitlines():
+            entry = line.strip()
+            if not entry or entry.startswith("#") or entry == QUEUE_PLACEHOLDER:
+                continue
+            if entry not in seen:
+                seen.add(entry)
+                sources.append(entry)
+        return sources
+
+    def set_queue_sources(self, sources: list[str]) -> None:
+        cleaned = [s.strip() for s in sources if s and s.strip() and not s.strip().startswith("#")]
+        if not cleaned:
+            self._clear_queue()
+            return
+        self._hide_queue_placeholder()
+        self._url_textbox.delete("1.0", "end")
+        self._url_textbox.insert("1.0", "\n".join(cleaned))
+        self._update_queue_counter()
+
+    def append_queue_sources(self, new_sources: list[str]) -> int:
+        existing = self.get_queued_sources()
+        seen = set(existing)
+        added = 0
+        for item in new_sources:
+            clean = item.strip()
+            if clean and not clean.startswith("#") and clean not in seen:
+                existing.append(clean)
+                seen.add(clean)
+                added += 1
+        if existing:
+            self._hide_queue_placeholder()
+            self._url_textbox.delete("1.0", "end")
+            self._url_textbox.insert("1.0", "\n".join(existing))
+        self._update_queue_counter()
+        return added
+
+    def _clear_queue(self) -> None:
+        self._url_textbox.delete("1.0", "end")
+        focus_w = self.focus_get()
+        inner_tb = getattr(self._url_textbox, "_textbox", None)
+        if focus_w is not None and (focus_w == self._url_textbox or focus_w == inner_tb):
+            self._queue_placeholder_active = False
+            self._url_textbox.configure(text_color=TEXT_PRIMARY)
+        else:
+            self._show_queue_placeholder()
+        self._update_queue_counter()
+
+    def _update_queue_counter(self) -> None:
+        sources = self.get_queued_sources()
+        self.url_var.set("\n".join(sources))
+        n = len(sources)
+        if n == 0:
+            self._queue_count_badge.configure(
+                text="  0 videos  ", fg_color="#232938", text_color=TEXT_MUTED
+            )
+        elif n == 1:
+            self._queue_count_badge.configure(
+                text="  1 video  ", fg_color="#1e3a8a", text_color="#60a5fa"
+            )
+        else:
+            self._queue_count_badge.configure(
+                text=f"  {n} videos queued  ", fg_color="#064e3b", text_color="#34d399"
+            )
 
     def _build_settings_card(self, model_choices: list[str], default_max_clips: int = 8) -> None:
         card = ctk.CTkFrame(
@@ -1818,14 +2083,24 @@ class AutoClipperApp(ctk.CTk):
 
     # ------------------------------------------------------------------ UI actions
     def _refresh_source_hint(self) -> None:
-        source_mp4 = self._workspace_dir() / "source.mp4"
+        ws = self._workspace_dir()
+        source_mp4 = ws / "source.mp4"
+        batch_dir = ws / "batch"
+        batch_cached = (
+            sum(1 for d in batch_dir.iterdir() if d.is_dir() and (d / "source.mp4").exists())
+            if batch_dir.is_dir()
+            else 0
+        )
+        batch_note = f"  |  {batch_cached} batch cache(s)" if batch_cached else ""
         if source_mp4.exists():
             size_mb = source_mp4.stat().st_size / (1024 * 1024)
             self._source_hint_label.configure(
-                text=f"Cached workspace/source.mp4 ({size_mb:.1f} MB) — check 'Force (--force)' for a new video"
+                text=f"Cached source.mp4 ({size_mb:.1f} MB){batch_note}"
             )
+        elif batch_cached:
+            self._source_hint_label.configure(text=f"{batch_cached} cached batch video(s)")
         else:
-            self._source_hint_label.configure(text="No cached workspace/source.mp4 yet")
+            self._source_hint_label.configure(text="No cached source.mp4 yet")
 
     def _refresh_tiktok_badge(self) -> None:
         acc = tiktok.get_account_status(self._workspace_dir(), self._load_config(), verify_remote=False)
@@ -1867,17 +2142,17 @@ class AutoClipperApp(ctk.CTk):
         if cmd is not None:
             self._launch_subprocess(cmd, is_preview=False)
 
-    def _browse_local_file(self) -> None:
-        selected = filedialog.askopenfilename(
+    def _browse_local_files(self) -> None:
+        selected = filedialog.askopenfilenames(
             parent=self,
-            title="Select Local Video File",
+            title="Select Local Video File(s)",
             filetypes=[
                 ("Video files", "*.mp4 *.mkv *.mov *.MP4 *.MKV *.MOV"),
                 ("All files", "*.*"),
             ],
         )
         if selected:
-            self.url_var.set(selected)
+            self.append_queue_sources(list(selected))
 
     def _open_output_folder(self) -> None:
         out_dir = self._output_dir()
@@ -1958,7 +2233,8 @@ class AutoClipperApp(ctk.CTk):
         self._log_box.configure(state="disabled")
 
     def _set_status(self, status: str) -> None:
-        bg_color, fg_color = BADGE_STYLES.get(status, BADGE_STYLES["Idle"])
+        style_key = "Running..." if status.startswith("Running") else status
+        bg_color, fg_color = BADGE_STYLES.get(style_key, BADGE_STYLES["Idle"])
         self._status_badge.configure(
             text=f"  ●  {status}  ",
             fg_color=bg_color,
@@ -2033,20 +2309,27 @@ class AutoClipperApp(ctk.CTk):
                     self._set_status("Error")
                     return None
 
-        url_raw = self.url_var.get().strip()
+        urls = self.get_queued_sources()
         source_exists = (self._workspace_dir() / "source.mp4").exists()
         needs_source = preview_split or step in ("all", "download")
-        if needs_source and not url_raw and not source_exists:
+        if needs_source and not urls and not source_exists:
             self._append_log(
-                "[gui] error: please paste a YouTube/Twitch URL or browse a local video file first "
+                "[gui] error: please paste one or more YouTube/Twitch URLs or add local video file(s) first "
                 "(workspace/source.mp4 does not exist yet).\n"
             )
             self._set_status("Error")
             return None
 
         cmd = [sys.executable, "-u", str(MAIN_SCRIPT)]
-        if url_raw:
-            cmd.extend(["--url", url_raw])
+        if len(urls) > 32:
+            ws = self._workspace_dir()
+            ws.mkdir(parents=True, exist_ok=True)
+            urls_file = ws / ".gui_batch_urls.txt"
+            urls_file.write_text("\n".join(urls) + "\n", encoding="utf-8")
+            cmd.extend(["--urls-file", str(urls_file)])
+        else:
+            for u in urls:
+                cmd.extend(["--url", u])
 
         cmd.extend(["--lang", self.lang_var.get()])
         cmd.extend(["--mode", self.mode_var.get()])
@@ -2096,6 +2379,7 @@ class AutoClipperApp(ctk.CTk):
         self._cancelled = False
         self._is_preview_run = is_preview
         self._at_line_overwrite = False
+        self._batch_log_tail = ""
 
         pretty_cmd = " ".join(shlex.quote(part) for part in cmd)
         self._append_log(f"\n[gui] $ {pretty_cmd}\n")
@@ -2214,6 +2498,14 @@ class AutoClipperApp(ctk.CTk):
     def _append_log(self, text: str) -> None:
         if not text:
             return
+        if self._proc is not None and not self._cancelled:
+            combined_scan = self._batch_log_tail + text
+            matches = BATCH_PROGRESS_RE.findall(combined_scan)
+            if matches:
+                cur_idx, tot_idx = matches[-1]
+                self._set_status(f"Running ({cur_idx}/{tot_idx})...")
+            self._batch_log_tail = combined_scan[-96:]
+
         self._log_box.configure(state="normal")
         for token in TOKEN_SPLIT_RE.split(text):
             if not token:

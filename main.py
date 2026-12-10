@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """auto-clipper: download -> transcribe -> find viral clips -> reframe to 9:16 -> burn subtitles + custom covers."""
 import argparse
+from dataclasses import dataclass
+import hashlib
 import json
+import re
 import sys
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 import clip_finder
 import downloader
@@ -14,6 +18,17 @@ from reframer import LAYOUTS, preview_smart_split, preview_split, resolve_split_
 
 ROOT = Path(__file__).resolve().parent
 STEPS = ("download", "transcribe", "find", "render")
+BATCH_META_FILENAME = ".batch_meta.json"
+URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
+
+
+@dataclass
+class _BatchVideoResult:
+    index: int
+    label: str
+    status: str  # "ok", "skipped", "failed"
+    clips_rendered: int = 0
+    note: str = ""
 
 
 def parse_only(text: str | None) -> set[int] | None:
@@ -32,7 +47,18 @@ def parse_only(text: str | None) -> set[int] | None:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Turn Twitch/YouTube videos into 1080x1920 subtitled clips.")
-    p.add_argument("--url", help="Video/VOD URL (a local video file path also works)")
+    p.add_argument(
+        "--url",
+        action="append",
+        nargs="+",
+        metavar="URL_OR_PATH",
+        help="Video/VOD URL or local video path (repeatable or space-separated for multi-video batches)",
+    )
+    p.add_argument(
+        "--urls-file",
+        metavar="PATH",
+        help="Text file containing one URL or local video path per line (blank lines and # comments ignored)",
+    )
     p.add_argument("--lang", default="en", help="Transcription language (default: en)")
     p.add_argument("--mode", choices=clip_finder.MODES, default="auto",
                    help="Clip selection: auto = local audio+text highlight detector, no LLM needed (default); "
@@ -87,6 +113,105 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Redo steps even if their output already exists (with --step find: regenerate clips.json)")
     p.add_argument("--config", default=str(ROOT / "config.json"), help="Path to config.json")
     return p
+
+
+def collect_video_sources(args: argparse.Namespace, parser: argparse.ArgumentParser) -> list[str]:
+    """Flatten --url and --urls-file entries, stripping comments/blanks and deduplicating in order."""
+    raw_entries: list[str] = []
+    for group in args.url or []:
+        if isinstance(group, (list, tuple)):
+            raw_entries.extend(group)
+        elif isinstance(group, str):
+            raw_entries.append(group)
+
+    if args.urls_file:
+        uf_path = Path(args.urls_file).expanduser()
+        if not uf_path.is_file():
+            parser.error(f"--urls-file not found: {uf_path}")
+        try:
+            lines = uf_path.read_text(encoding="utf-8").splitlines()
+        except OSError as exc:
+            parser.error(f"could not read --urls-file {uf_path}: {exc}")
+        for line in lines:
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#"):
+                raw_entries.append(stripped)
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    duplicates = 0
+    for item in raw_entries:
+        cleaned = item.strip()
+        if not cleaned or cleaned.startswith("#"):
+            continue
+        if cleaned in seen:
+            duplicates += 1
+            continue
+        seen.add(cleaned)
+        deduped.append(cleaned)
+    if duplicates:
+        print(f"[main] removed {duplicates} duplicate video entry/entries from queue")
+    return deduped
+
+
+def batch_video_slot(root_workspace: Path, source_entry: str, batch_index: int) -> tuple[Path, str, str]:
+    """Return (per_video_workspace, collision_free_stem_prefix, human_label) for a batch item."""
+    local = Path(source_entry).expanduser()
+    is_url = bool(URL_SCHEME_RE.match(source_entry)) and not local.is_file()
+
+    if not is_url:
+        norm_key = str(local.resolve()) if local.exists() else str(local)
+        short_hash = hashlib.sha1(norm_key.encode("utf-8")).hexdigest()[:8]
+        clean_stem = re.sub(r"[^a-zA-Z0-9]+", "_", local.stem).strip("_").lower()[:18] or "video"
+        safe_tag = re.sub(r"[^a-zA-Z0-9]+", "", clean_stem)[:12] or short_hash[:6]
+        folder_key = f"local_{clean_stem}_{short_hash}"
+        label = local.name or source_entry
+    else:
+        short_hash = hashlib.sha1(source_entry.encode("utf-8")).hexdigest()[:8]
+        parsed = urlparse(source_entry)
+        host = (parsed.hostname or "").lower().removeprefix("www.")
+        qs = parse_qs(parsed.query)
+
+        yt_match = re.search(r"(?:youtu\.be/|youtube\.com/(?:shorts|live|embed)/)([A-Za-z0-9_-]{11})", source_entry)
+        yt_id = (qs.get("v", [""])[0] if "youtube.com" in host else "") or (yt_match.group(1) if yt_match else "")
+        tw_vod = re.search(r"twitch\.tv/videos/(\d+)", source_entry)
+        tw_clip = re.search(r"(?:twitch\.tv/[^/]+/clip/|clips\.twitch\.tv/)([A-Za-z0-9_-]+)", source_entry)
+
+        if yt_id and re.fullmatch(r"[A-Za-z0-9_-]{6,16}", yt_id):
+            safe_tag = re.sub(r"[^a-zA-Z0-9]+", "", yt_id)[:12] or short_hash[:6]
+            folder_key = f"yt_{yt_id}_{short_hash[:6]}"
+        elif tw_vod:
+            vod_id = tw_vod.group(1)
+            safe_tag = f"tw{vod_id}"[:12]
+            folder_key = f"tw_{vod_id}_{short_hash[:6]}"
+        elif tw_clip:
+            clip_slug = tw_clip.group(1)[:16]
+            safe_tag = re.sub(r"[^a-zA-Z0-9]+", "", clip_slug)[:12] or short_hash[:6]
+            folder_key = f"twclip_{clip_slug}_{short_hash[:6]}"
+        else:
+            host_tag = re.sub(r"[^a-zA-Z0-9]+", "", host.split(".")[0])[:8]
+            path_tag = re.sub(r"[^a-zA-Z0-9]+", "", Path(parsed.path).stem)[:10]
+            safe_tag = (path_tag or host_tag or short_hash[:6])[:12]
+            folder_key = f"url_{safe_tag.lower()}_{short_hash}"
+        label = source_entry
+
+    video_ws = root_workspace / "batch" / folder_key
+    stem_prefix = f"v{batch_index:02d}_{safe_tag}"
+    return video_ws, stem_prefix, label
+
+
+def _write_batch_meta(video_ws: Path, source_entry: str, label: str, stem_prefix: str, batch_index: int) -> None:
+    video_ws.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "source": source_entry,
+        "label": label,
+        "stem_prefix": stem_prefix,
+        "batch_index": batch_index,
+    }
+    try:
+        (video_ws / BATCH_META_FILENAME).write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
 
 
 def preview_window(args: argparse.Namespace, workspace: Path, cfg: dict) -> tuple[float, float] | None:
@@ -151,17 +276,31 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.layout in ("split", "smart_split") or args.preview_split:
         resolve_split_boxes(cfg, args.split_preset)  # fail fast on an unknown preset
 
+    urls = collect_video_sources(args, parser)
+    is_batch = len(urls) >= 2
+
     if args.preview_split:
-        if args.url and (args.force or not source.exists()):
-            downloader.download_video(args.url, workspace, args.force)
-        if not source.exists():
+        if is_batch:
+            first_url = urls[0]
+            preview_ws, _, first_label = batch_video_slot(workspace, first_url, 1)
+            print(f"[main] batch --preview-split: previewing first video (1/{len(urls)}): {first_label}")
+            preview_src = preview_ws / "source.mp4"
+            if args.force or not preview_src.exists():
+                downloader.download_video(first_url, preview_ws, args.force)
+        else:
+            single_url = urls[0] if urls else None
+            preview_ws = workspace
+            preview_src = source
+            if single_url and (args.force or not preview_src.exists()):
+                downloader.download_video(single_url, workspace, args.force)
+        if not preview_src.exists():
             parser.error("--preview-split needs workspace/source.mp4 (pass --url once to download it)")
         at = clip_finder.parse_hms(args.preview_at) if args.preview_at else None
         if args.layout == "smart_split":
-            window = None if at is not None else preview_window(args, workspace, cfg)
-            preview_smart_split(source, workspace, cfg, args.split_preset, window, at)
+            window = None if at is not None else preview_window(args, preview_ws, cfg)
+            preview_smart_split(preview_src, workspace, cfg, args.split_preset, window, at)
         else:
-            preview_split(source, workspace, cfg, args.split_preset, at)
+            preview_split(preview_src, workspace, cfg, args.split_preset, at)
         return 0
 
     steps = STEPS if args.step == "all" else (args.step,)
@@ -177,14 +316,31 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         acc = tiktok.preflight_publish(workspace, cfg, refresh=True)
         print(f"[tiktok] preflight OK: connected as {acc.label}")
 
+    if is_batch:
+        return _run_batch(
+            urls=urls,
+            args=args,
+            cfg=cfg,
+            workspace=workspace,
+            output=output,
+            steps=steps,
+            only=only,
+            max_clips=max_clips,
+            count_mode=count_mode,
+            min_score=min_score,
+            want_publish=want_publish,
+            publish_interval=publish_interval,
+        )
+
+    single_url = urls[0] if urls else None
     if "download" in steps:
-        if args.url:
+        if single_url:
             clips_json = workspace / "clips.json"
             if (args.force or not source.exists()) and clips_json.exists():  # a new download invalidates the old clip list
                 clips_json.replace(workspace / "clips.previous.json")
                 clip_finder.clear_clips_meta(workspace)
                 print("[main] moved the old clips.json to clips.previous.json")
-            downloader.run(args.url, workspace, args.force)
+            downloader.run(single_url, workspace, args.force)
         elif source.exists():
             print("[main] no --url given, reusing workspace/source.mp4")
             downloader.extract_audio(source, workspace / "audio.wav", args.force)
@@ -294,6 +450,248 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             print(f"[main] {len(pub_failed)} clip(s) failed to publish: {', '.join(pub_failed)}")
             return 1
     return 0
+
+
+def _run_batch(
+    *,
+    urls: list[str],
+    args: argparse.Namespace,
+    cfg: dict,
+    workspace: Path,
+    output: Path,
+    steps: tuple[str, ...],
+    only: set[int] | None,
+    max_clips: int,
+    count_mode: str,
+    min_score: float,
+    want_publish: bool,
+    publish_interval: float | None,
+) -> int:
+    """Process 2+ videos in isolated workspace/batch/<key>/ folders with collision-free output stems."""
+    total = len(urls)
+    print(
+        f"[main] starting multi-video batch: {total} videos "
+        f"(mode={args.mode}, count_mode={count_mode}, max_clips={max_clips}/video)"
+    )
+    if "find" in steps and args.min_score is not None and count_mode == "fixed":
+        print("[main] note: --min-score is ignored when --count-mode is 'fixed'")
+
+    slots = [batch_video_slot(workspace, u, idx) for idx, u in enumerate(urls, 1)]
+    batch_sources = [(v_ws, prefix) for v_ws, prefix, _ in slots]
+    results: list[_BatchVideoResult] = []
+    all_rendered_mp4s: list[Path] = []
+    any_error = False
+
+    non_publish_steps = tuple(s for s in steps if s != "publish")
+    make_covers = None if not args.no_cover else False
+    render_cap = args.max_clips if not only else None
+
+    if non_publish_steps:
+        for idx, (url, (video_ws, stem_prefix, label)) in enumerate(zip(urls, slots), 1):
+            print(f"\n========== [batch {idx}/{total}] {label} ==========")
+            _write_batch_meta(video_ws, url, label, stem_prefix, idx)
+            v_source = video_ws / "source.mp4"
+            v_clips = video_ws / "clips.json"
+
+            try:
+                if "download" in steps:
+                    if (args.force or not v_source.exists()) and v_clips.exists():
+                        v_clips.replace(video_ws / "clips.previous.json")
+                        clip_finder.clear_clips_meta(video_ws)
+                        print("[main] moved previous clips.json to clips.previous.json")
+                    downloader.run(url, video_ws, args.force)
+
+                if "transcribe" in steps:
+                    transcriber.transcribe(video_ws, cfg["whisper"], args.lang, args.force)
+
+                if "find" in steps:
+                    clips = clip_finder.find_clips(
+                        video_ws,
+                        cfg,
+                        args.mode,
+                        args.force,
+                        max_clips,
+                        lang=args.lang,
+                        count_mode=count_mode,
+                        min_score=min_score,
+                    )
+                    if clips is None:
+                        note = f"waiting for manual clips.json in {video_ws}"
+                        if "render" in steps:
+                            print(f"[main] {note} — skipping render for this video")
+                        results.append(_BatchVideoResult(idx, label, "skipped", 0, note))
+                        continue
+                    if len(clips) == 0:
+                        note = f"0 clips met min_score={min_score:.1f}"
+                        if "render" in steps:
+                            print(f"[main] {note} — skipping render for this video")
+                        results.append(_BatchVideoResult(idx, label, "skipped", 0, note))
+                        continue
+
+                if "render" in steps:
+                    if (
+                        "find" not in steps
+                        and (args.max_clips is not None or args.count_mode is not None or args.min_score is not None)
+                        and not only
+                        and clip_finder.clips_need_refresh(
+                            video_ws, cfg, args.mode, max_clips, count_mode=count_mode, min_score=min_score
+                        )
+                    ):
+                        refreshed = clip_finder.find_clips(
+                            video_ws,
+                            cfg,
+                            args.mode,
+                            args.force,
+                            max_clips,
+                            lang=args.lang,
+                            count_mode=count_mode,
+                            min_score=min_score,
+                        )
+                        if refreshed is not None and len(refreshed) == 0:
+                            note = f"0 clips met min_score={min_score:.1f}"
+                            print(f"[main] {note} — skipping render for this video")
+                            results.append(_BatchVideoResult(idx, label, "skipped", 0, note))
+                            continue
+
+                    done, failed = renderer.render_all(
+                        video_ws,
+                        output,
+                        cfg,
+                        args.layout,
+                        args.split_preset,
+                        only,
+                        make_covers=make_covers,
+                        max_clips=render_cap,
+                        lang=args.lang,
+                        stem_prefix=stem_prefix,
+                    )
+                    all_rendered_mp4s.extend(done)
+                    print(f"\n[main] [batch {idx}/{total}] rendered {len(done)} clip(s) into {output}/")
+                    for path in done:
+                        print(f"        {path.name}")
+                    if failed:
+                        any_error = True
+                        note = f"{len(failed)} clip(s) failed ({', '.join(failed)})"
+                        print(f"[main] [batch {idx}/{total}] {note}")
+                        results.append(_BatchVideoResult(idx, label, "failed", len(done), note))
+                    else:
+                        results.append(_BatchVideoResult(idx, label, "ok", len(done), f"prefix={stem_prefix}"))
+                    continue
+
+                if "cover" in steps:
+                    done_cov, failed_cov = renderer.render_covers(
+                        video_ws,
+                        output,
+                        cfg,
+                        args.layout,
+                        args.split_preset,
+                        only,
+                        max_clips=render_cap,
+                        stem_prefix=stem_prefix,
+                    )
+                    print(f"\n[main] [batch {idx}/{total}] generated {len(done_cov)} cover(s) into {output}/")
+                    if failed_cov:
+                        any_error = True
+                        results.append(
+                            _BatchVideoResult(idx, label, "failed", len(done_cov), f"{len(failed_cov)} cover(s) failed")
+                        )
+                    else:
+                        results.append(_BatchVideoResult(idx, label, "ok", len(done_cov), "covers generated"))
+                    continue
+
+                if "copy" in steps:
+                    written = renderer.render_post_copy(
+                        video_ws,
+                        output,
+                        cfg,
+                        only=only,
+                        max_clips=render_cap,
+                        lang=args.lang,
+                        stem_prefix=stem_prefix,
+                    )
+                    print(f"\n[main] [batch {idx}/{total}] updated post copy for {len(written)} clip(s)")
+                    results.append(_BatchVideoResult(idx, label, "ok", len(written), "post copy updated"))
+                    continue
+
+                results.append(_BatchVideoResult(idx, label, "ok", 0, f"completed {'+'.join(non_publish_steps)}"))
+            except Exception as exc:
+                any_error = True
+                err_line = str(exc).strip().splitlines()[0] if str(exc).strip() else exc.__class__.__name__
+                print(f"[main] [batch {idx}/{total}] FAILED ({label}): {err_line}")
+                results.append(_BatchVideoResult(idx, label, "failed", 0, err_line))
+
+    if want_publish:
+        try:
+            if "render" in steps:
+                if all_rendered_mp4s:
+                    published, pub_failed = tiktok.publish_clips(
+                        workspace,
+                        output,
+                        cfg,
+                        interval_minutes=publish_interval,
+                        post_mode=args.tiktok_mode,
+                        privacy_level=args.tiktok_privacy,
+                        force=args.force,
+                        dry_run=args.dry_run_tiktok,
+                        lang=args.lang,
+                        mp4_paths=all_rendered_mp4s,
+                    )
+                    action_word = "scheduled (dry-run)" if args.dry_run_tiktok else "published"
+                    print(f"\n[main] {action_word} {len(published)} batch clip(s) on TikTok")
+                    if pub_failed:
+                        any_error = True
+                        print(f"[main] {len(pub_failed)} clip(s) failed to publish: {', '.join(pub_failed)}")
+                else:
+                    print("\n[main] no clips were rendered across the batch — skipping TikTok publish")
+            else:
+                published, pub_failed = tiktok.publish_clips(
+                    workspace,
+                    output,
+                    cfg,
+                    interval_minutes=publish_interval,
+                    only=only,
+                    max_clips=render_cap,
+                    post_mode=args.tiktok_mode,
+                    privacy_level=args.tiktok_privacy,
+                    force=args.force,
+                    dry_run=args.dry_run_tiktok,
+                    lang=args.lang,
+                    batch_sources=batch_sources,
+                )
+                action_word = "scheduled (dry-run)" if args.dry_run_tiktok else "published"
+                print(f"\n[main] {action_word} {len(published)} batch clip(s) on TikTok")
+                if pub_failed:
+                    any_error = True
+                    print(f"[main] {len(pub_failed)} clip(s) failed to publish: {', '.join(pub_failed)}")
+        except Exception as exc:
+            any_error = True
+            print(f"\n[main] TikTok batch publish error: {exc}")
+
+    if results:
+        ok_count = sum(1 for r in results if r.status == "ok")
+        skip_count = sum(1 for r in results if r.status == "skipped")
+        fail_count = sum(1 for r in results if r.status == "failed")
+        total_rendered = sum(r.clips_rendered for r in results)
+        print(f"\n========== [batch summary: {total} video(s)] ==========")
+        for r in results:
+            tag = "OK" if r.status == "ok" else ("SKIPPED" if r.status == "skipped" else "FAILED")
+            note_sfx = f" — {r.note}" if r.note else ""
+            clip_part = f"{r.clips_rendered} clip(s)" if "render" in steps else tag
+            if "render" in steps:
+                print(f"  [{r.index}/{total}] [{tag:<7}] {r.label} -> {clip_part}{note_sfx}")
+            else:
+                print(f"  [{r.index}/{total}] [{tag:<7}] {r.label}{note_sfx}")
+        if "render" in steps:
+            print(
+                f"[main] batch finished: {ok_count}/{total} succeeded, {skip_count} skipped, "
+                f"{fail_count} failed | total clips rendered in {output}/: {total_rendered}"
+            )
+        else:
+            print(
+                f"[main] batch finished: {ok_count}/{total} succeeded, {skip_count} skipped, {fail_count} failed"
+            )
+
+    return 1 if any_error else 0
 
 
 def main() -> int:

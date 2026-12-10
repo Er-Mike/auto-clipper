@@ -756,6 +756,99 @@ def publish_single_video(
 
 
 # ----------------------------------------------------------------------------- post item collection & queue
+def _post_item_from_mp4(index: int, mp4: Path, output: Path, tcfg: dict, lang: str) -> PostItem:
+    stem = mp4.stem
+    raw_title = re.sub(r"^(?:v\d+_[a-zA-Z0-9_-]+_)?\d+_", "", stem)
+    clip: dict = {"title": raw_title, "hook": raw_title.replace("_", " ")}
+    post_json = output / f"{stem}.post.json"
+    if post_json.exists():
+        try:
+            clip.update(json.loads(post_json.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            pass
+    enrich_clip_social(clip, clip.get("hook", ""), tcfg=tcfg, lang=lang)
+    if not post_json.exists():
+        write_post_files(output, stem, clip)
+    return PostItem(
+        index=index,
+        stem=stem,
+        mp4_path=mp4,
+        post_title=clip["post_title"],
+        description=clip["description"],
+        hashtags=clip["hashtags"],
+        caption=compose_tiktok_caption(clip),
+    )
+
+
+def _collect_workspace_items(
+    video_ws: Path,
+    output: Path,
+    cfg: dict,
+    *,
+    only: set[int] | None,
+    max_clips: int | None,
+    lang: str,
+    require_mp4: bool,
+    stem_prefix: str = "",
+) -> list[PostItem]:
+    tcfg = cfg.get("tiktok", {})
+    clean_prefix = stem_prefix.strip().strip("_")
+    clips_path = video_ws / "clips.json"
+    transcript_path = video_ws / "transcript.txt"
+    segs = load_segments(transcript_path)
+    clips = read_clips(
+        clips_path, segs, cfg["clips"], None if only else max_clips, tcfg=tcfg, lang=lang
+    )
+    if only:
+        missing = sorted(n for n in only if not 1 <= n <= len(clips))
+        if missing:
+            raise ValueError(f"--only refers to clip(s) {missing}, but clips.json has {len(clips)}")
+
+    items: list[PostItem] = []
+    for i, clip in enumerate(clips, 1):
+        if only and i not in only:
+            continue
+        stem = f"{clean_prefix}_{i:02d}_{clip['title']}" if clean_prefix else f"{i:02d}_{clip['title']}"
+        mp4 = output / f"{stem}.mp4"
+        if not mp4.exists():
+            pat = f"{clean_prefix}_*_{clip['title']}.mp4" if clean_prefix else f"*_{clip['title']}.mp4"
+            alt = sorted(output.glob(pat))
+            if alt:
+                mp4 = alt[0]
+                stem = mp4.stem
+            elif require_mp4:
+                print(f"[tiktok] skipping {stem}.mp4 (file not found in {output}/ — render it first)")
+                continue
+        post_json = output / f"{stem}.post.json"
+        if post_json.exists():
+            try:
+                saved_meta = json.loads(post_json.read_text(encoding="utf-8"))
+                if saved_meta.get("post_title"):
+                    clip["post_title"] = saved_meta["post_title"]
+                if saved_meta.get("description"):
+                    clip["description"] = saved_meta["description"]
+                if saved_meta.get("hashtags"):
+                    clip["hashtags"] = normalize_hashtags(saved_meta["hashtags"], max_tags=12)
+            except (OSError, ValueError):
+                pass
+        else:
+            write_post_files(output, stem, clip)
+
+        caption = compose_tiktok_caption(clip)
+        items.append(
+            PostItem(
+                index=i,
+                stem=stem,
+                mp4_path=mp4,
+                post_title=clip["post_title"],
+                description=clip["description"],
+                hashtags=clip["hashtags"],
+                caption=caption,
+            )
+        )
+    return items
+
+
 def collect_post_items(
     workspace: Path,
     output: Path,
@@ -765,6 +858,8 @@ def collect_post_items(
     max_clips: int | None = None,
     lang: str | None = None,
     require_mp4: bool = True,
+    mp4_paths: list[Path] | None = None,
+    batch_sources: list[tuple[Path, str]] | None = None,
 ) -> list[PostItem]:
     """Collect rendered MP4 clips in output/ paired with generated title, description and hashtags."""
     if require_mp4 and not output.exists():
@@ -773,60 +868,50 @@ def collect_post_items(
 
     lang = lang or cfg.get("whisper", {}).get("language", "en")
     tcfg = cfg.get("tiktok", {})
-    clips_path = workspace / "clips.json"
-    transcript_path = workspace / "transcript.txt"
 
     items: list[PostItem] = []
-    if clips_path.exists() and transcript_path.exists():
-        segs = load_segments(transcript_path)
-        clips = read_clips(
-            clips_path, segs, cfg["clips"], None if only else max_clips, tcfg=tcfg, lang=lang
-        )
-        if only:
-            missing = sorted(n for n in only if not 1 <= n <= len(clips))
-            if missing:
-                raise ValueError(f"--only refers to clip(s) {missing}, but clips.json has {len(clips)}")
-
-        for i, clip in enumerate(clips, 1):
-            if only and i not in only:
+    if mp4_paths is not None:
+        for i, mp4 in enumerate(mp4_paths, 1):
+            if require_mp4 and not mp4.exists():
+                print(f"[tiktok] skipping {mp4.name} (file not found in {output}/ — render it first)")
                 continue
-            stem = f"{i:02d}_{clip['title']}"
-            mp4 = output / f"{stem}.mp4"
-            if not mp4.exists():
-                alt = sorted(output.glob(f"*_{clip['title']}.mp4"))
-                if alt:
-                    mp4 = alt[0]
-                    stem = mp4.stem
-                elif require_mp4:
-                    print(f"[tiktok] skipping {stem}.mp4 (file not found in {output}/ — render it first)")
-                    continue
-            post_json = output / f"{stem}.post.json"
-            if post_json.exists():
-                try:
-                    saved_meta = json.loads(post_json.read_text(encoding="utf-8"))
-                    if saved_meta.get("post_title"):
-                        clip["post_title"] = saved_meta["post_title"]
-                    if saved_meta.get("description"):
-                        clip["description"] = saved_meta["description"]
-                    if saved_meta.get("hashtags"):
-                        clip["hashtags"] = normalize_hashtags(saved_meta["hashtags"], max_tags=12)
-                except (OSError, ValueError):
-                    pass
-            else:
-                write_post_files(output, stem, clip)
-
-            caption = compose_tiktok_caption(clip)
-            items.append(
-                PostItem(
-                    index=i,
-                    stem=stem,
-                    mp4_path=mp4,
-                    post_title=clip["post_title"],
-                    description=clip["description"],
-                    hashtags=clip["hashtags"],
-                    caption=caption,
+            items.append(_post_item_from_mp4(len(items) + 1, mp4, output, tcfg, lang))
+    elif batch_sources is not None:
+        for video_ws, prefix in batch_sources:
+            clean_prefix = prefix.strip().strip("_")
+            if (video_ws / "clips.json").exists() and (video_ws / "transcript.txt").exists():
+                sub_items = _collect_workspace_items(
+                    video_ws,
+                    output,
+                    cfg,
+                    only=only,
+                    max_clips=max_clips,
+                    lang=lang,
+                    require_mp4=require_mp4,
+                    stem_prefix=clean_prefix,
                 )
-            )
+                items.extend(sub_items)
+            elif clean_prefix:
+                mp4_files = sorted(output.glob(f"{clean_prefix}_*.mp4"))
+                if max_clips and not only:
+                    mp4_files = mp4_files[:max_clips]
+                for i, mp4 in enumerate(mp4_files, 1):
+                    if only and i not in only:
+                        continue
+                    items.append(_post_item_from_mp4(i, mp4, output, tcfg, lang))
+        for seq_idx, it in enumerate(items, 1):
+            it.index = seq_idx
+    elif (workspace / "clips.json").exists() and (workspace / "transcript.txt").exists():
+        items = _collect_workspace_items(
+            workspace,
+            output,
+            cfg,
+            only=only,
+            max_clips=max_clips,
+            lang=lang,
+            require_mp4=require_mp4,
+            stem_prefix="",
+        )
     else:
         # Fallback: scan rendered MP4s in output/ directly
         mp4_files = sorted(output.glob("*.mp4"))
@@ -835,29 +920,7 @@ def collect_post_items(
         for i, mp4 in enumerate(mp4_files, 1):
             if only and i not in only:
                 continue
-            stem = mp4.stem
-            raw_title = re.sub(r"^\d+_", "", stem)
-            clip = {"title": raw_title, "hook": raw_title.replace("_", " ")}
-            post_json = output / f"{stem}.post.json"
-            if post_json.exists():
-                try:
-                    clip.update(json.loads(post_json.read_text(encoding="utf-8")))
-                except (OSError, ValueError):
-                    pass
-            enrich_clip_social(clip, clip.get("hook", ""), tcfg=tcfg, lang=lang)
-            if not post_json.exists():
-                write_post_files(output, stem, clip)
-            items.append(
-                PostItem(
-                    index=i,
-                    stem=stem,
-                    mp4_path=mp4,
-                    post_title=clip["post_title"],
-                    description=clip["description"],
-                    hashtags=clip["hashtags"],
-                    caption=compose_tiktok_caption(clip),
-                )
-            )
+            items.append(_post_item_from_mp4(len(items) + 1, mp4, output, tcfg, lang))
 
     if not items:
         raise RuntimeError(f"No rendered .mp4 clips found in {output}/ to publish (run the 'render' step first).")
@@ -903,6 +966,8 @@ def publish_clips(
     force: bool = False,
     dry_run: bool = False,
     lang: str | None = None,
+    mp4_paths: list[Path] | None = None,
+    batch_sources: list[tuple[Path, str]] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Publish or schedule rendered clips to TikTok at the chosen interval. Returns (published, failed)."""
     tcfg = cfg.get("tiktok", {})
@@ -912,7 +977,15 @@ def publish_clips(
     mode = (post_mode or str(tcfg.get("post_mode", "direct"))).strip().lower()
 
     items = collect_post_items(
-        workspace, output, cfg, only=only, max_clips=max_clips, lang=lang, require_mp4=not dry_run
+        workspace,
+        output,
+        cfg,
+        only=only,
+        max_clips=max_clips,
+        lang=lang,
+        require_mp4=not dry_run,
+        mp4_paths=mp4_paths,
+        batch_sources=batch_sources,
     )
     qdata = _load_queue(workspace)
     history: dict = qdata["history"]
