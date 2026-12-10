@@ -1,0 +1,52 @@
+name: Bundle Repo Context for NotebookLM
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Bundle source files into repo_context.txt
+        run: |
+          python3 - << 'PY'
+          import pathlib
+
+          exts = {".py", ".md", ".txt", ".sh", ".yml", ".yaml"}
+          skip_dirs = {".git", ".github", "venv", ".venv", "workspace", "output", "__pycache__"}
+          skip_files = {"config.json", "all_code.txt", "repo_context.txt"}
+
+          files = sorted(
+              p for p in pathlib.Path(".").rglob("*")
+              if p.is_file()
+              and p.suffix in exts
+              and not any(d in p.parts for d in skip_dirs)
+              and p.name not in skip_files
+          )
+
+          with open("/tmp/repo_context.txt", "w", encoding="utf-8") as out:
+              out.write(f"Repository snapshot: {len(files)} files\n")
+              for f in files:
+                  out.write(f"\n==================== FILE: {f} ====================\n")
+                  out.write(f.read_text(encoding="utf-8", errors="ignore"))
+          print(f"Bundled {len(files)} files.")
+          PY
+
+      - name: Push repo_context.txt to context branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan context
+          git rm -rf . >/dev/null 2>&1 || true
+          cp /tmp/repo_context.txt repo_context.txt
+          git add repo_context.txt
+          git commit -m "chore: update repo_context.txt"
+          git push -f origin context
