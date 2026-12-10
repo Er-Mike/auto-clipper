@@ -454,21 +454,27 @@ def normalize_clips(items: list[dict], segs, ccfg: dict, snap: bool, default_sco
         except (KeyError, ValueError, TypeError):
             print(f"[find] skipping clip #{n}: missing or invalid start/end")
             continue
+        is_reviewed = "enabled" in item
         if snap:  # small local models hallucinate timestamps; snap them to real line boundaries
             start, end = _nearest(starts, start), _nearest(ends, end)
-        end = min(end, total_end)
-        if start >= total_end or end <= start:
-            print(f"[find] skipping clip #{n}: range {hms(start)}-{hms(end)} is outside the transcript")
-            continue
-        if end - start > max_s:  # trim over-long clips back to the last line end that fits
-            fitting = [e for e in ends if start < e <= start + max_s]
-            if not fitting:
-                print(f"[find] skipping clip #{n}: longer than {max_s:.0f}s and cannot be trimmed")
+        if is_reviewed:
+            if start < 0.0 or end <= start:
+                print(f"[find] skipping clip #{n}: invalid reviewed range {hms(start)}-{hms(end)}")
                 continue
-            end = max(fitting)
-        if end - start < min_s:
-            print(f"[find] skipping clip #{n}: only {end - start:.0f}s (minimum {min_s:.0f}s)")
-            continue
+        else:
+            end = min(end, total_end)
+            if start >= total_end or end <= start:
+                print(f"[find] skipping clip #{n}: range {hms(start)}-{hms(end)} is outside the transcript")
+                continue
+            if end - start > max_s:  # trim over-long clips back to the last line end that fits
+                fitting = [e for e in ends if start < e <= start + max_s]
+                if not fitting:
+                    print(f"[find] skipping clip #{n}: longer than {max_s:.0f}s and cannot be trimmed")
+                    continue
+                end = max(fitting)
+            if end - start < min_s:
+                print(f"[find] skipping clip #{n}: only {end - start:.0f}s (minimum {min_s:.0f}s)")
+                continue
         title = _slug(item.get("title"), f"clip_{n:02d}")
         hook = str(item.get("hook") or title.replace("_", " ")).strip()
         cover = " ".join(str(item.get("cover") or "").split())
@@ -477,6 +483,8 @@ def normalize_clips(items: list[dict], segs, ccfg: dict, snap: bool, default_sco
         window_text = " ".join(t for s, e, t in segs if e > start and s < end)
         entry = {"title": title, "start": start, "end": end, "hook": hook,
                  "score": score if score is not None else default_score}
+        if is_reviewed:
+            entry["enabled"] = bool(item["enabled"])
         if cover:
             entry["cover"] = cover
         if mood:
@@ -554,6 +562,8 @@ def _finalize(
             item["hashtags"] = c["hashtags"]
         if c.get("score") is not None:
             item["score"] = c["score"]
+        if "enabled" in c:
+            item["enabled"] = bool(c["enabled"])
         final.append(item)
     _unique_titles(final)
     return final
@@ -650,7 +660,7 @@ def clips_need_refresh(
         return False
     meta = _read_clips_meta(workspace)
     if meta is not None:
-        if meta.get("clips_mtime_ns") != clips_path.stat().st_mtime_ns:
+        if meta.get("hand_edited") or meta.get("clips_mtime_ns") != clips_path.stat().st_mtime_ns:
             return False  # hand-edited after generation; never overwrite silently
         if (
             meta.get("max_clips") != max_clips
@@ -668,8 +678,8 @@ def clips_need_refresh(
         items = _parse_model_output(clips_path.read_text(encoding="utf-8"))
     except OSError:
         return False
-    if not items or not any(it.get("score") is not None for it in items):
-        return False  # custom/manual clips without scores; preserve as-is
+    if not items or any("enabled" in it for it in items) or not any(it.get("score") is not None for it in items):
+        return False  # hand-reviewed or custom/manual clips; preserve as-is
     if count_mode == "auto":
         return len(items) > max_clips or any(
             it.get("score") is not None and float(it["score"]) < eff_min for it in items
@@ -683,13 +693,19 @@ def read_clips(path: Path, segs, ccfg: dict, max_clips: int | None = None,
     items = _parse_model_output(path.read_text(encoding="utf-8"))
     if items is None:
         raise ValueError(f"{path} does not contain valid JSON")
+    is_reviewed = any(isinstance(it, dict) and "enabled" in it for it in items)
     norm = normalize_clips(items, segs, ccfg, snap=False, tcfg=tcfg, lang=lang)
-    kept = dedupe(norm, ccfg.get("dedupe_overlap_ratio", 0.5))
-    if max_clips and len(kept) > max_clips and any(c.get("score") is not None for c in kept):
-        best = sorted(kept, key=lambda c: (-(c.get("score") or 0.0), c["start"]))[:max_clips]
-        kept = sorted(best, key=lambda c: c["start"])
-    enrich_clips_social_batch(kept, segs, tcfg=tcfg, lang=lang, overwrite=False)
-    clips = _finalize(kept, ccfg.get("dedupe_overlap_ratio", 0.5), max_clips)
+    if is_reviewed:
+        kept = sorted(norm, key=lambda c: c["start"])
+        enrich_clips_social_batch(kept, segs, tcfg=tcfg, lang=lang, overwrite=False)
+        clips = _finalize(kept, ratio=1.01, max_clips=None)
+    else:
+        kept = dedupe(norm, ccfg.get("dedupe_overlap_ratio", 0.5))
+        if max_clips and len(kept) > max_clips and any(c.get("score") is not None for c in kept):
+            best = sorted(kept, key=lambda c: (-(c.get("score") or 0.0), c["start"]))[:max_clips]
+            kept = sorted(best, key=lambda c: c["start"])
+        enrich_clips_social_batch(kept, segs, tcfg=tcfg, lang=lang, overwrite=False)
+        clips = _finalize(kept, ccfg.get("dedupe_overlap_ratio", 0.5), max_clips)
     if not clips:
         raise ValueError(f"{path} contains no usable clips (check timestamps against transcript.txt)")
     return clips
@@ -2955,7 +2971,7 @@ def find_clips(
 
         if t_mtime > c_mtime:
             stale_reason = "transcript.txt is newer than clips.json"
-        elif meta is not None and meta.get("clips_mtime_ns") == c_mtime:
+        elif meta is not None and not meta.get("hand_edited") and meta.get("clips_mtime_ns") == c_mtime:
             meta_min = meta.get("min_score")
             if meta.get("max_clips") != max_clips:
                 stale_reason = f"max_clips changed ({meta.get('max_clips')} -> {max_clips})"
@@ -2980,15 +2996,16 @@ def find_clips(
             except ValueError as exc:
                 stale_reason = f"cached clips.json is no longer valid ({exc})"
             else:
-                if meta is None and count_mode == "fixed" and len(clips) != max_clips:
+                is_reviewed = any("enabled" in c for c in clips)
+                if meta is None and not is_reviewed and count_mode == "fixed" and len(clips) != max_clips:
                     stale_reason = f"max_clips={max_clips} differs from cached clips.json ({len(clips)} clip(s))"
-                elif meta is None and count_mode == "auto" and (
+                elif meta is None and not is_reviewed and count_mode == "auto" and (
                     len(clips) > max_clips
                     or any(c.get("score") is not None and float(c["score"]) < eff_min for c in clips)
                 ):
                     stale_reason = f"cached clips.json does not match count_mode=auto (max={max_clips}, min_score={eff_min:g})"
                 else:
-                    if meta is None:
+                    if meta is None and not is_reviewed:
                         _write_clips_meta(
                             workspace, clips_path, transcript, mode, max_clips, ccfg, len(clips),
                             count_mode=count_mode, min_score=eff_min,

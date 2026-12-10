@@ -83,6 +83,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Run one step only (default: all; 'cover' regenerates covers; "
                         "'copy' regenerates distinct titles/descriptions/hashtags; "
                         "'publish' uploads/schedules rendered clips to TikTok)")
+    p.add_argument("--stop-after-find", action="store_true",
+                   help="Run download -> transcribe -> find and pause before render/publish for clip review")
+    p.add_argument("--workspace-dir", metavar="PATH", default=None,
+                   help="Optional override workspace directory (used e.g. when rendering a specific reviewed batch slot)")
+    p.add_argument("--stem-prefix", metavar="PREFIX", default="",
+                   help="Optional filename stem prefix for single-workspace render/cover/copy")
     p.add_argument("--split-preset", help="Webcam preset for split / smart_split (see config.json); "
                                           "for smart_split it only hints which corner to look at first")
     p.add_argument("--preview-split", action="store_true",
@@ -255,9 +261,11 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if not cfg_path.is_absolute():
         cfg_path = ROOT / cfg_path
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-    ws_raw = Path(cfg["paths"]["workspace"]).expanduser()
+    ws_raw = Path(args.workspace_dir).expanduser() if args.workspace_dir else Path(cfg["paths"]["workspace"]).expanduser()
     out_raw = Path(cfg["paths"]["output"]).expanduser()
     workspace = ws_raw if ws_raw.is_absolute() else (ROOT / ws_raw)
+    root_ws_raw = Path(cfg["paths"]["workspace"]).expanduser()
+    root_workspace = root_ws_raw if root_ws_raw.is_absolute() else (ROOT / root_ws_raw)
     output = out_raw if out_raw.is_absolute() else (ROOT / out_raw)
     workspace.mkdir(parents=True, exist_ok=True)
     source = workspace / "source.mp4"
@@ -270,12 +278,12 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     count_mode, min_score = clip_finder.resolve_count_settings(cfg, args.count_mode, args.min_score)
 
     if args.tiktok_disconnect:
-        if not tiktok.disconnect_account(workspace, cfg):
+        if not tiktok.disconnect_account(root_workspace, cfg):
             print("[tiktok] no connected TikTok account found")
         return 0
 
     if args.tiktok_status:
-        acc = tiktok.get_account_status(workspace, cfg, verify_remote=True)
+        acc = tiktok.get_account_status(root_workspace, cfg, verify_remote=True)
         if acc is None:
             print("[tiktok] status: not connected (run --tiktok-connect to link an account)")
         else:
@@ -284,7 +292,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         return 0
 
     if args.tiktok_connect:
-        tiktok.connect_account(workspace, cfg)
+        tiktok.connect_account(root_workspace, cfg)
         return 0
 
     if args.install_scheduler:
@@ -296,7 +304,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         return 0
 
     if args.clean_cache:
-        cleaned, freed_b, names = scheduler.clean_batch_media_caches(workspace, cfg, output=output, manual=True)
+        cleaned, freed_b, names = scheduler.clean_batch_media_caches(root_workspace, cfg, output=output, manual=True)
         freed_mb = freed_b / (1024 * 1024)
         if cleaned or freed_b > 0:
             detail = f" ({', '.join(names)})" if names else ""
@@ -309,17 +317,17 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         return 0
 
     if args.queue_clear_failed:
-        removed = scheduler.clear_failed_entries(workspace, cfg, output=output)
+        removed = scheduler.clear_failed_entries(root_workspace, cfg, output=output)
         print(f"[scheduler] removed {removed} failed/cancelled entry/entries from {tiktok.QUEUE_FILENAME}")
         return 0
 
     if args.queue_status:
-        scheduler.print_queue_status(workspace, cfg, output=output)
+        scheduler.print_queue_status(root_workspace, cfg, output=output)
         return 0
 
     if args.queue_publish_now:
         res = scheduler.run_queue_tick(
-            workspace,
+            root_workspace,
             cfg,
             output=output,
             target_id=args.queue_publish_now.strip(),
@@ -328,7 +336,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         return 1 if res.status == "failed" else 0
 
     if args.queue_tick:
-        res = scheduler.run_queue_tick(workspace, cfg, output=output)
+        res = scheduler.run_queue_tick(root_workspace, cfg, output=output)
         return 1 if res.status == "failed" else 0
 
     publish_interval: float | None = None
@@ -365,17 +373,23 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             preview_split(preview_src, workspace, cfg, args.split_preset, at)
         return 0
 
-    steps = STEPS if args.step == "all" else (args.step,)
+    if args.stop_after_find and args.step == "all":
+        steps: tuple[str, ...] = ("download", "transcribe", "find")
+    else:
+        steps = STEPS if args.step == "all" else (args.step,)
     only = parse_only(args.only)
 
     want_publish = (
-        "publish" in steps
-        or args.post_tiktok
-        or args.dry_run_tiktok
-        or ("render" in steps and bool(cfg.get("tiktok", {}).get("auto_post_after_render", False)))
+        not args.stop_after_find
+        and (
+            "publish" in steps
+            or args.post_tiktok
+            or args.dry_run_tiktok
+            or ("render" in steps and bool(cfg.get("tiktok", {}).get("auto_post_after_render", False)))
+        )
     )
     if want_publish and not args.dry_run_tiktok:
-        acc = tiktok.preflight_publish(workspace, cfg, refresh=True)
+        acc = tiktok.preflight_publish(root_workspace, cfg, refresh=True)
         print(f"[tiktok] preflight OK: connected as {acc.label}")
 
     if is_batch:
@@ -437,6 +451,8 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 )
             return 0
 
+    rendered_mp4s: list[Path] | None = None
+    stem_prefix = (args.stem_prefix or "").strip()
     if "render" in steps:
         if (
             "find" not in steps
@@ -465,7 +481,9 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         make_covers = None if not args.no_cover else False
         render_cap = args.max_clips if not only else None
         done, failed = renderer.render_all(workspace, output, cfg, args.layout, args.split_preset,
-                                           only, make_covers=make_covers, max_clips=render_cap, lang=args.lang)
+                                           only, make_covers=make_covers, max_clips=render_cap, lang=args.lang,
+                                           stem_prefix=stem_prefix)
+        rendered_mp4s = done
         print(f"\n[main] rendered {len(done)} clip(s) into {output}/")
         for path in done:
             print(f"        {path.name}")
@@ -476,7 +494,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if "cover" in steps:
         render_cap = args.max_clips if not only else None
         done, failed = renderer.render_covers(workspace, output, cfg, args.layout, args.split_preset,
-                                              only, max_clips=render_cap)
+                                              only, max_clips=render_cap, stem_prefix=stem_prefix)
         print(f"\n[main] generated {len(done)} cover(s) into {output}/")
         for path in done:
             print(f"        {path.name}")
@@ -487,20 +505,24 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if "copy" in steps:
         render_cap = args.max_clips if not only else None
         written = renderer.render_post_copy(
-            workspace, output, cfg, only=only, max_clips=render_cap, lang=args.lang
+            workspace, output, cfg, only=only, max_clips=render_cap, lang=args.lang, stem_prefix=stem_prefix
         )
         print(f"\n[main] updated post copy (title, description, hashtags) for {len(written)} clip(s) in {output}/")
 
     if want_publish:
+        if rendered_mp4s is not None and not rendered_mp4s:
+            print("\n[main] no enabled clips were rendered — skipping TikTok publish")
+            return 0
         render_cap = args.max_clips if not only else None
         ok = _execute_publish(
             args=args,
-            workspace=workspace,
+            workspace=root_workspace,
             output=output,
             cfg=cfg,
             publish_interval=publish_interval,
             only=only,
             max_clips=render_cap,
+            mp4_paths=rendered_mp4s,
             label_noun="clip(s)",
         )
         if not ok:

@@ -204,7 +204,9 @@ def render_all(workspace: Path, output: Path, cfg: dict, layout: str, split_pres
     segs = load_segments(transcript_path)
     raw_saved = json.loads(clips_path.read_text(encoding="utf-8"))
     needs_ai_copy = isinstance(raw_saved, list) and any(
-        isinstance(it, dict) and not (it.get("post_title") and it.get("description") and it.get("hashtags"))
+        isinstance(it, dict)
+        and it.get("enabled", True) is not False
+        and not (it.get("post_title") and it.get("description") and it.get("hashtags"))
         for it in raw_saved
     )
     clips = read_clips(clips_path, segs, cfg["clips"],
@@ -232,8 +234,11 @@ def render_all(workspace: Path, output: Path, cfg: dict, layout: str, split_pres
     for i, clip in enumerate(clips, 1):
         if only and i not in only:
             continue
-        t0, t1 = clip_bounds(clip, cfg)
         stem = _format_stem(i, clip["title"], stem_prefix)
+        if clip.get("enabled", True) is False:
+            print(f"[render] skipping disabled clip {i}/{len(clips)}: {stem}")
+            continue
+        t0, t1 = clip_bounds(clip, cfg)
         print(f"\n[render] clip {i}/{len(clips)}: {stem}  ({clip['start']} -> {clip['end']}, layout={layout})")
         try:
             ass = subs_dir / f"{stem}.ass"
@@ -283,6 +288,9 @@ def render_covers(workspace: Path, output: Path, cfg: dict, layout: str, split_p
         if only and i not in only:
             continue
         stem = _format_stem(i, clip["title"], stem_prefix)
+        if clip.get("enabled", True) is False:
+            print(f"[cover] skipping disabled clip {i}/{len(clips)}: {stem}")
+            continue
         mp4 = output / f"{stem}.mp4"
         try:
             cov = generate_cover(source, clip, output, stem, layout, cfg, words, profile=profile,
@@ -308,6 +316,9 @@ def render_post_copy(workspace: Path, output: Path, cfg: dict, only: set[int] | 
         if only and i not in only:
             continue
         stem = _format_stem(i, clip["title"], clean_prefix)
+        if clip.get("enabled", True) is False:
+            print(f"[render] skipping disabled clip {i}/{len(clips)}: {stem}")
+            continue
         if not (output / f"{stem}.mp4").exists():
             pat = f"{clean_prefix}_*_{clip['title']}.mp4" if clean_prefix else f"*_{clip['title']}.mp4"
             alt = sorted(output.glob(pat))

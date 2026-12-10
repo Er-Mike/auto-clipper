@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import codecs
+import copy
+from dataclasses import dataclass, field
 import json
 import os
 import queue
@@ -22,6 +24,7 @@ from PIL import Image
 
 import clip_finder
 import renderer
+import review_utils
 import scheduler
 import tiktok
 
@@ -97,6 +100,8 @@ BTN_TEAL = "#0d9488"
 BTN_TEAL_HOVER = "#0f766e"
 BTN_PINK = "#db2777"
 BTN_PINK_HOVER = "#be185d"
+BTN_REVIEW = "#7c3aed"
+BTN_REVIEW_HOVER = "#6d28d9"
 BTN_DANGER = "#dc2626"
 BTN_DANGER_HOVER = "#b91c1c"
 
@@ -1642,6 +1647,1862 @@ class TikTokManagerWindow(ctk.CTkToplevel):
         self._refresh_queue_tab(only_if_changed=False)
 
 
+@dataclass
+class _WorkspaceReviewSession:
+    target: review_utils.WorkspaceTarget
+    clips: list[dict]
+    words: list[dict]
+    orig_clips_json: str
+    orig_words: list[dict]
+    source_path: Path
+    video_duration: float | None = None
+    has_words_backup: bool = False
+    selected_idx: int = 0
+    pending_global_replaces: list[tuple[str, str, bool, bool]] = field(default_factory=list)
+
+    def is_dirty(self) -> bool:
+        if self.pending_global_replaces:
+            return True
+        cur_clips_json = json.dumps(self.clips, sort_keys=True, ensure_ascii=False)
+        if cur_clips_json != self.orig_clips_json:
+            return True
+        return self.words != self.orig_words
+
+
+class GlobalReplaceDialog(ctk.CTkToplevel):
+    """Modal dialog for Find & Replace across words.json, transcript.txt, and clip metadata."""
+
+    def __init__(
+        self,
+        parent: ClipReviewWindow,
+        initial_find: str = "",
+    ) -> None:
+        super().__init__(parent, fg_color=BG_ROOT)
+        self.title("Global Find & Replace")
+        self.geometry("480x325")
+        self.resizable(False, False)
+        self.transient(parent)
+
+        self._parent = parent
+        self.find_var = tk.StringVar(value=initial_find.strip())
+        self.replace_var = tk.StringVar(value="")
+        self.match_case_var = tk.BooleanVar(value=False)
+        self.whole_word_var = tk.BooleanVar(value=True)
+
+        self.grid_columnconfigure(0, weight=1)
+
+        card = ctk.CTkFrame(
+            self, fg_color=BG_CARD, corner_radius=10, border_width=1, border_color=BORDER_SUBTLE
+        )
+        card.grid(row=0, column=0, sticky="nsew", padx=14, pady=14)
+        card.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            card,
+            text="Fix Recurring Whisper Typo Across Full Transcript",
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(size=14, weight="bold"),
+        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=14, pady=(12, 4))
+
+        ctk.CTkLabel(
+            card,
+            text="Updates spoken words (words.json), transcript.txt lines, and clip titles/descriptions/hashtags.",
+            text_color=TEXT_MUTED,
+            wraplength=430,
+            justify="left",
+            font=ctk.CTkFont(size=11),
+        ).grid(row=1, column=0, columnspan=2, sticky="w", padx=14, pady=(0, 10))
+
+        ctk.CTkLabel(
+            card, text="Find:", text_color=TEXT_PRIMARY, font=ctk.CTkFont(size=12, weight="bold")
+        ).grid(row=2, column=0, sticky="w", padx=(14, 8), pady=6)
+        self._find_entry = ctk.CTkEntry(
+            card,
+            textvariable=self.find_var,
+            height=32,
+            fg_color=BG_INPUT,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+            placeholder_text="e.g. medical distribs",
+        )
+        self._find_entry.grid(row=2, column=1, sticky="ew", padx=(0, 14), pady=6)
+
+        ctk.CTkLabel(
+            card, text="Replace:", text_color=TEXT_PRIMARY, font=ctk.CTkFont(size=12, weight="bold")
+        ).grid(row=3, column=0, sticky="w", padx=(14, 8), pady=6)
+        self._replace_entry = ctk.CTkEntry(
+            card,
+            textvariable=self.replace_var,
+            height=32,
+            fg_color=BG_INPUT,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+            placeholder_text="e.g. medical care",
+        )
+        self._replace_entry.grid(row=3, column=1, sticky="ew", padx=(0, 14), pady=6)
+
+        opts = ctk.CTkFrame(card, fg_color="transparent")
+        opts.grid(row=4, column=0, columnspan=2, sticky="w", padx=14, pady=(6, 10))
+        ctk.CTkCheckBox(
+            opts,
+            text="Whole word / phrase",
+            variable=self.whole_word_var,
+            checkbox_width=18,
+            checkbox_height=18,
+            border_color=BORDER_INPUT,
+            fg_color=BTN_PRIMARY,
+            hover_color=BTN_PRIMARY_HOVER,
+            text_color=TEXT_MUTED,
+            font=ctk.CTkFont(size=12),
+        ).grid(row=0, column=0, padx=(0, 18))
+        ctk.CTkCheckBox(
+            opts,
+            text="Match case",
+            variable=self.match_case_var,
+            checkbox_width=18,
+            checkbox_height=18,
+            border_color=BORDER_INPUT,
+            fg_color=BTN_PRIMARY,
+            hover_color=BTN_PRIMARY_HOVER,
+            text_color=TEXT_MUTED,
+            font=ctk.CTkFont(size=12),
+        ).grid(row=0, column=1)
+
+        btns = ctk.CTkFrame(card, fg_color="transparent")
+        btns.grid(row=5, column=0, columnspan=2, sticky="e", padx=14, pady=(6, 14))
+        ctk.CTkButton(
+            btns,
+            text="Cancel",
+            width=94,
+            height=32,
+            fg_color=BTN_SECONDARY,
+            hover_color=BTN_SECONDARY_HOVER,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            command=self.destroy,
+        ).grid(row=0, column=0, padx=(0, 8))
+        ctk.CTkButton(
+            btns,
+            text="Replace All",
+            width=120,
+            height=32,
+            fg_color=BTN_PRIMARY,
+            hover_color=BTN_PRIMARY_HOVER,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._on_apply,
+        ).grid(row=0, column=1)
+
+        self._find_entry.bind("<Return>", lambda _e: self._on_apply())
+        self._replace_entry.bind("<Return>", lambda _e: self._on_apply())
+        self.after(80, self._focus_initial)
+
+    def _focus_initial(self) -> None:
+        if not self.winfo_exists():
+            return
+        self.lift()
+        if self.find_var.get().strip():
+            self._replace_entry.focus_set()
+        else:
+            self._find_entry.focus_set()
+
+    def _on_apply(self) -> None:
+        needle = self.find_var.get().strip()
+        if not needle:
+            messagebox.showwarning("Find & Replace", "Please enter text to find.", parent=self)
+            return
+        self._parent.apply_global_replace(
+            needle,
+            self.replace_var.get(),
+            match_case=self.match_case_var.get(),
+            whole_word=self.whole_word_var.get(),
+        )
+        self.destroy()
+
+
+class ClipReviewWindow(ctk.CTkToplevel):
+    """Interactive Clip Review & Transcript Correction Studio."""
+
+    THUMB_SIZE = (232, 130)
+
+    def __init__(
+        self,
+        app: AutoClipperApp,
+        targets: list[review_utils.WorkspaceTarget],
+        *,
+        continue_pipeline: bool = False,
+    ) -> None:
+        super().__init__(app, fg_color=BG_ROOT)
+        self._app = app
+        self._continue_pipeline = continue_pipeline
+        self.title("Auto-Clipper — Clip Review & Transcript Correction Studio")
+        self.geometry("1290x880")
+        self.minsize(1040, 720)
+
+        self._targets: list[review_utils.WorkspaceTarget] = list(targets)
+        self._target_by_label: dict[str, review_utils.WorkspaceTarget] = {
+            t.label: t for t in self._targets
+        }
+        self._sessions: dict[Path, _WorkspaceReviewSession] = {}
+        self._active_target: review_utils.WorkspaceTarget | None = None
+
+        self._loading_inspector = False
+        self._loaded_clip_bounds: tuple[float, float] | None = None
+        self._loaded_transcript_text: str = ""
+        self._regen_seed = 0
+
+        self._thumb_req_id = 0
+        self._thumb_debounce_id: str | None = None
+        self._thumb_images: list[ctk.CTkImage | None] = [None, None, None]
+        self._preview_handle: review_utils.PreviewHandle | None = None
+        self._preview_poll_id: str | None = None
+        self._replace_dialog: GlobalReplaceDialog | None = None
+
+        # Tk variables for inspector
+        self.ws_selector_var = tk.StringVar(value=self._targets[0].label if self._targets else "")
+        default_min_q = f"{self._app.min_score_var.get():.1f}"
+        self.reject_threshold_var = tk.StringVar(value=default_min_q)
+
+        self.start_var = tk.StringVar(value="")
+        self.end_var = tk.StringVar(value="")
+        self.slug_var = tk.StringVar(value="")
+        self.cover_var = tk.StringVar(value="")
+        self.hook_var = tk.StringVar(value="")
+        self.post_title_var = tk.StringVar(value="")
+        self.hashtags_var = tk.StringVar(value="")
+
+        self._clip_row_widgets: list[dict] = []
+
+        self._build_layout()
+        if self._targets:
+            self._activate_target(self._targets[0])
+
+        self.protocol("WM_DELETE_WINDOW", self._on_cancel)
+        self.after(80, self._bring_to_front)
+        self._schedule_preview_poll()
+
+    def _bring_to_front(self) -> None:
+        if self.winfo_exists():
+            self.lift()
+            self.focus_force()
+
+    def reconfigure_mode(
+        self, targets: list[review_utils.WorkspaceTarget], *, continue_pipeline: bool
+    ) -> None:
+        """Refresh workspace targets and render button label when re-opening an existing window."""
+        self._continue_pipeline = continue_pipeline
+        render_text = (
+            "▶  Save & Continue to Render"
+            if self._continue_pipeline
+            else "▶  Save & Render Approved Clips"
+        )
+        self._save_render_btn.configure(text=render_text)
+        if targets:
+            self._targets = list(targets)
+            self._target_by_label = {t.label: t for t in self._targets}
+            labels = [t.label for t in self._targets]
+            self._ws_menu.configure(values=labels)
+            if self._active_target is None or self._active_target.label not in self._target_by_label:
+                self.ws_selector_var.set(labels[0])
+                self._activate_target(self._targets[0])
+
+    # ------------------------------------------------------------------ UI construction
+    def _build_layout(self) -> None:
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+
+        # 1. Top Workspace / Header Bar
+        top_bar = ctk.CTkFrame(
+            self, fg_color=BG_CARD, corner_radius=10, border_width=1, border_color=BORDER_SUBTLE
+        )
+        top_bar.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 8))
+        top_bar.grid_columnconfigure(1, weight=1)
+
+        title_col = ctk.CTkFrame(top_bar, fg_color="transparent")
+        title_col.grid(row=0, column=0, sticky="w", padx=14, pady=10)
+        ctk.CTkLabel(
+            title_col,
+            text="Clip Review & Transcript Correction Studio",
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(size=16, weight="bold"),
+        ).grid(row=0, column=0, sticky="w")
+        self._summary_label = ctk.CTkLabel(
+            title_col,
+            text="",
+            text_color=TEXT_MUTED,
+            font=ctk.CTkFont(size=12),
+        )
+        self._summary_label.grid(row=1, column=0, sticky="w")
+
+        ws_box = ctk.CTkFrame(top_bar, fg_color="transparent")
+        ws_box.grid(row=0, column=2, sticky="e", padx=14, pady=10)
+        ctk.CTkLabel(
+            ws_box,
+            text="VIDEO / WORKSPACE:",
+            text_color=TEXT_MUTED,
+            font=ctk.CTkFont(size=11, weight="bold"),
+        ).grid(row=0, column=0, padx=(0, 8))
+
+        ws_labels = [t.label for t in self._targets] or ["No workspace"]
+        self._ws_menu = ctk.CTkOptionMenu(
+            ws_box,
+            variable=self.ws_selector_var,
+            values=ws_labels,
+            width=340,
+            height=32,
+            fg_color=BG_INPUT,
+            button_color=BTN_SECONDARY,
+            button_hover_color=BTN_SECONDARY_HOVER,
+            dropdown_fg_color=BG_CARD,
+            dropdown_hover_color=BTN_SECONDARY_HOVER,
+            text_color=TEXT_PRIMARY,
+            command=self._on_switch_workspace_label,
+        )
+        self._ws_menu.grid(row=0, column=1, padx=(0, 8))
+
+        ctk.CTkButton(
+            ws_box,
+            text="↻ Reload",
+            width=86,
+            height=32,
+            fg_color=BTN_SECONDARY,
+            hover_color=BTN_SECONDARY_HOVER,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            font=ctk.CTkFont(size=12),
+            command=self._on_reload_workspace,
+        ).grid(row=0, column=2)
+
+        # 2. Main Split Body: Left Clip List + Right Clip Inspector
+        body = ctk.CTkFrame(self, fg_color="transparent")
+        body.grid(row=1, column=0, sticky="nsew", padx=14, pady=0)
+        body.grid_columnconfigure(0, weight=0, minsize=380)
+        body.grid_columnconfigure(1, weight=1)
+        body.grid_rowconfigure(0, weight=1)
+
+        self._build_left_panel(body)
+        self._build_right_panel(body)
+
+        # 3. Bottom Action Bar
+        bottom = ctk.CTkFrame(
+            self, fg_color=BG_CARD, corner_radius=10, border_width=1, border_color=BORDER_SUBTLE
+        )
+        bottom.grid(row=2, column=0, sticky="ew", padx=14, pady=(8, 12))
+        bottom.grid_columnconfigure(0, weight=1)
+
+        self._feedback_label = ctk.CTkLabel(
+            bottom,
+            text="Review clips, fix Whisper subtitle typos, and render only approved moments.",
+            text_color=TEXT_MUTED,
+            font=ctk.CTkFont(size=12),
+        )
+        self._feedback_label.grid(row=0, column=0, sticky="w", padx=14, pady=10)
+
+        act_box = ctk.CTkFrame(bottom, fg_color="transparent")
+        act_box.grid(row=0, column=1, sticky="e", padx=14, pady=10)
+
+        ctk.CTkButton(
+            act_box,
+            text="Cancel",
+            width=96,
+            height=36,
+            fg_color=BTN_SECONDARY,
+            hover_color=BTN_SECONDARY_HOVER,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            font=ctk.CTkFont(size=13),
+            command=self._on_cancel,
+        ).grid(row=0, column=0, padx=(0, 8))
+
+        ctk.CTkButton(
+            act_box,
+            text="Save Changes",
+            width=136,
+            height=36,
+            fg_color=BTN_TEAL,
+            hover_color=BTN_TEAL_HOVER,
+            font=ctk.CTkFont(size=13, weight="bold"),
+            command=self._on_save_only,
+        ).grid(row=0, column=1, padx=(0, 8))
+
+        render_text = (
+            "▶  Save & Continue to Render"
+            if self._continue_pipeline
+            else "▶  Save & Render Approved Clips"
+        )
+        self._save_render_btn = ctk.CTkButton(
+            act_box,
+            text=render_text,
+            width=236,
+            height=36,
+            fg_color=BTN_PRIMARY,
+            hover_color=BTN_PRIMARY_HOVER,
+            font=ctk.CTkFont(size=13, weight="bold"),
+            command=self._on_save_and_render,
+        )
+        self._save_render_btn.grid(row=0, column=2)
+
+    def _build_left_panel(self, parent: ctk.CTkFrame) -> None:
+        left = ctk.CTkFrame(
+            parent,
+            fg_color=BG_CARD,
+            corner_radius=10,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            width=385,
+        )
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        left.grid_propagate(False)
+        left.grid_columnconfigure(0, weight=1)
+        left.grid_rowconfigure(1, weight=1)
+
+        hdr = ctk.CTkFrame(left, fg_color="transparent")
+        hdr.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 4))
+        hdr.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            hdr,
+            text="DETECTED CLIPS",
+            text_color=TEXT_MUTED,
+            font=ctk.CTkFont(size=11, weight="bold"),
+        ).grid(row=0, column=0, sticky="w")
+        self._left_count_badge = ctk.CTkLabel(
+            hdr,
+            text="0 clips",
+            fg_color="#232938",
+            text_color=TEXT_MUTED,
+            corner_radius=6,
+            padx=8,
+            pady=2,
+            font=ctk.CTkFont(size=11, weight="bold"),
+        )
+        self._left_count_badge.grid(row=0, column=1, sticky="e")
+
+        self._clip_list_scroll = ctk.CTkScrollableFrame(
+            left,
+            fg_color=BG_CONSOLE,
+            corner_radius=8,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+        )
+        self._clip_list_scroll.grid(row=1, column=0, sticky="nsew", padx=10, pady=4)
+        self._clip_list_scroll.grid_columnconfigure(0, weight=1)
+
+        bulk = ctk.CTkFrame(left, fg_color="transparent")
+        bulk.grid(row=2, column=0, sticky="ew", padx=10, pady=(4, 10))
+        bulk.grid_columnconfigure(0, weight=1)
+        bulk.grid_columnconfigure(1, weight=0)
+        bulk.grid_columnconfigure(2, weight=0)
+        bulk.grid_columnconfigure(3, weight=1)
+
+        ctk.CTkButton(
+            bulk,
+            text="Approve All",
+            height=30,
+            width=92,
+            fg_color=BTN_SECONDARY,
+            hover_color=BTN_SECONDARY_HOVER,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            font=ctk.CTkFont(size=12),
+            command=self._on_approve_all,
+        ).grid(row=0, column=0, sticky="ew", padx=(0, 4))
+
+        ctk.CTkButton(
+            bulk,
+            text="Reject <",
+            height=30,
+            width=74,
+            fg_color=BTN_SECONDARY,
+            hover_color=BTN_SECONDARY_HOVER,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            font=ctk.CTkFont(size=12),
+            command=self._on_reject_below_score,
+        ).grid(row=0, column=1, padx=(2, 2))
+
+        ctk.CTkEntry(
+            bulk,
+            textvariable=self.reject_threshold_var,
+            width=48,
+            height=30,
+            justify="center",
+            fg_color=BG_INPUT,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(size=12),
+        ).grid(row=0, column=2, padx=(0, 4))
+
+        ctk.CTkButton(
+            bulk,
+            text="Delete Rejected",
+            height=30,
+            width=112,
+            fg_color="#3b1820",
+            hover_color=BTN_DANGER_HOVER,
+            border_width=1,
+            border_color="#7f1d1d",
+            text_color="#fca5a5",
+            font=ctk.CTkFont(size=12),
+            command=self._on_delete_rejected,
+        ).grid(row=0, column=3, sticky="ew", padx=(2, 0))
+
+    def _build_right_panel(self, parent: ctk.CTkFrame) -> None:
+        right_card = ctk.CTkFrame(
+            parent, fg_color=BG_CARD, corner_radius=10, border_width=1, border_color=BORDER_SUBTLE
+        )
+        right_card.grid(row=0, column=1, sticky="nsew")
+        right_card.grid_columnconfigure(0, weight=1)
+        right_card.grid_rowconfigure(0, weight=1)
+
+        insp = ctk.CTkScrollableFrame(right_card, fg_color="transparent")
+        insp.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
+        insp.grid_columnconfigure(0, weight=1)
+
+        # --- Section A: Visual Frame Strip ---
+        strip_card = ctk.CTkFrame(
+            insp, fg_color=BG_CONSOLE, corner_radius=8, border_width=1, border_color=BORDER_SUBTLE
+        )
+        strip_card.grid(row=0, column=0, sticky="ew", padx=6, pady=(4, 8))
+        for col in range(3):
+            strip_card.grid_columnconfigure(col, weight=1)
+
+        self._thumb_labels: list[ctk.CTkLabel] = []
+        self._thumb_captions: list[ctk.CTkLabel] = []
+        slot_titles = ("START FRAME", "MID FRAME", "END FRAME")
+        for col, slot_name in enumerate(slot_titles):
+            cell = ctk.CTkFrame(strip_card, fg_color=BG_INPUT, corner_radius=6)
+            cell.grid(row=0, column=col, sticky="ew", padx=6, pady=8)
+            cell.grid_columnconfigure(0, weight=1)
+
+            img_lbl = ctk.CTkLabel(
+                cell,
+                text="No preview",
+                width=self.THUMB_SIZE[0],
+                height=self.THUMB_SIZE[1],
+                fg_color=BG_INPUT,
+                text_color=TEXT_DIM,
+                font=ctk.CTkFont(size=11),
+            )
+            img_lbl.grid(row=0, column=0, padx=4, pady=(4, 2))
+            cap_lbl = ctk.CTkLabel(
+                cell,
+                text=slot_name,
+                text_color=TEXT_MUTED,
+                font=ctk.CTkFont(family="DejaVu Sans Mono", size=11),
+            )
+            cap_lbl.grid(row=1, column=0, pady=(0, 4))
+            self._thumb_labels.append(img_lbl)
+            self._thumb_captions.append(cap_lbl)
+
+        # --- Section B: Trim Controls & Segment Playback ---
+        trim_card = ctk.CTkFrame(
+            insp, fg_color=BG_CONSOLE, corner_radius=8, border_width=1, border_color=BORDER_SUBTLE
+        )
+        trim_card.grid(row=1, column=0, sticky="ew", padx=6, pady=(0, 8))
+        trim_card.grid_columnconfigure(2, weight=1)
+
+        # Start controls
+        ctk.CTkLabel(
+            trim_card,
+            text="START:",
+            text_color=TEXT_MUTED,
+            font=ctk.CTkFont(size=11, weight="bold"),
+        ).grid(row=0, column=0, sticky="w", padx=(12, 6), pady=(10, 6))
+        self._start_entry = ctk.CTkEntry(
+            trim_card,
+            textvariable=self.start_var,
+            width=112,
+            height=30,
+            fg_color=BG_INPUT,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family="DejaVu Sans Mono", size=12),
+        )
+        self._start_entry.grid(row=0, column=1, sticky="w", pady=(10, 6))
+        self._start_entry.bind("<Return>", lambda _e: self._on_manual_timestamp_edit("start"))
+        self._start_entry.bind("<FocusOut>", lambda _e: self._on_manual_timestamp_edit("start"))
+
+        s_nudges = ctk.CTkFrame(trim_card, fg_color="transparent")
+        s_nudges.grid(row=0, column=2, sticky="w", padx=8, pady=(10, 6))
+        for col_i, (lbl, delta) in enumerate((("-2s", -2.0), ("-0.5s", -0.5), ("+0.5s", 0.5), ("+2s", 2.0))):
+            ctk.CTkButton(
+                s_nudges,
+                text=lbl,
+                width=50,
+                height=28,
+                fg_color=BTN_SECONDARY,
+                hover_color=BTN_SECONDARY_HOVER,
+                border_width=1,
+                border_color=BORDER_INPUT,
+                font=ctk.CTkFont(size=11),
+                command=lambda d=delta: self._on_nudge("start", d),
+            ).grid(row=0, column=col_i, padx=2)
+
+        self._duration_badge = ctk.CTkLabel(
+            trim_card,
+            text="Duration: --",
+            fg_color="#064e3b",
+            text_color="#34d399",
+            corner_radius=6,
+            padx=10,
+            pady=4,
+            font=ctk.CTkFont(size=12, weight="bold"),
+        )
+        self._duration_badge.grid(row=0, column=3, sticky="e", padx=12, pady=(10, 6))
+
+        # End controls
+        ctk.CTkLabel(
+            trim_card,
+            text="END:",
+            text_color=TEXT_MUTED,
+            font=ctk.CTkFont(size=11, weight="bold"),
+        ).grid(row=1, column=0, sticky="w", padx=(12, 6), pady=(2, 10))
+        self._end_entry = ctk.CTkEntry(
+            trim_card,
+            textvariable=self.end_var,
+            width=112,
+            height=30,
+            fg_color=BG_INPUT,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family="DejaVu Sans Mono", size=12),
+        )
+        self._end_entry.grid(row=1, column=1, sticky="w", pady=(2, 10))
+        self._end_entry.bind("<Return>", lambda _e: self._on_manual_timestamp_edit("end"))
+        self._end_entry.bind("<FocusOut>", lambda _e: self._on_manual_timestamp_edit("end"))
+
+        e_nudges = ctk.CTkFrame(trim_card, fg_color="transparent")
+        e_nudges.grid(row=1, column=2, sticky="w", padx=8, pady=(2, 10))
+        for col_i, (lbl, delta) in enumerate((("-2s", -2.0), ("-0.5s", -0.5), ("+0.5s", 0.5), ("+2s", 2.0))):
+            ctk.CTkButton(
+                e_nudges,
+                text=lbl,
+                width=50,
+                height=28,
+                fg_color=BTN_SECONDARY,
+                hover_color=BTN_SECONDARY_HOVER,
+                border_width=1,
+                border_color=BORDER_INPUT,
+                font=ctk.CTkFont(size=11),
+                command=lambda d=delta: self._on_nudge("end", d),
+            ).grid(row=0, column=col_i, padx=2)
+
+        self._play_btn = ctk.CTkButton(
+            trim_card,
+            text="▶  Play Segment (Audio+Video)",
+            width=226,
+            height=32,
+            fg_color=BTN_TEAL,
+            hover_color=BTN_TEAL_HOVER,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._on_toggle_playback,
+        )
+        self._play_btn.grid(row=1, column=3, sticky="e", padx=12, pady=(2, 10))
+
+        # --- Section C: Editable Subtitle Transcript Box ---
+        sub_card = ctk.CTkFrame(
+            insp, fg_color=BG_CONSOLE, corner_radius=8, border_width=1, border_color=BORDER_SUBTLE
+        )
+        sub_card.grid(row=2, column=0, sticky="ew", padx=6, pady=(0, 8))
+        sub_card.grid_columnconfigure(0, weight=1)
+
+        sub_hdr = ctk.CTkFrame(sub_card, fg_color="transparent")
+        sub_hdr.grid(row=0, column=0, sticky="ew", padx=10, pady=(8, 4))
+        sub_hdr.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            sub_hdr,
+            text="SUBTITLE TRANSCRIPT (words.json → .ass)",
+            text_color=TEXT_MUTED,
+            font=ctk.CTkFont(size=11, weight="bold"),
+        ).grid(row=0, column=0, sticky="w")
+
+        self._word_count_label = ctk.CTkLabel(
+            sub_hdr,
+            text="0 words",
+            text_color=TEXT_DIM,
+            font=ctk.CTkFont(size=11),
+        )
+        self._word_count_label.grid(row=0, column=1, padx=(0, 10))
+
+        ctk.CTkButton(
+            sub_hdr,
+            text="Global Find & Replace...",
+            height=28,
+            width=160,
+            fg_color=BTN_SECONDARY,
+            hover_color=BTN_SECONDARY_HOVER,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._open_global_replace_dialog,
+        ).grid(row=0, column=2, padx=(0, 6))
+
+        self._regen_copy_btn = ctk.CTkButton(
+            sub_hdr,
+            text="↻ Regenerate Social Copy from Fixed Text",
+            height=28,
+            width=244,
+            fg_color=BTN_REVIEW,
+            hover_color=BTN_REVIEW_HOVER,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._on_regenerate_social_from_text,
+        )
+        self._regen_copy_btn.grid(row=0, column=3)
+
+        self._transcript_box = ctk.CTkTextbox(
+            sub_card,
+            height=108,
+            fg_color=BG_INPUT,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+            wrap="word",
+            font=ctk.CTkFont(size=13),
+        )
+        self._transcript_box.grid(row=1, column=0, sticky="ew", padx=10, pady=(2, 4))
+        self._transcript_box.bind("<KeyRelease>", self._on_transcript_key_release)
+        self._transcript_box.bind("<FocusOut>", lambda _e: self._commit_current_inspector(commit_words=True))
+
+        sub_foot = ctk.CTkFrame(sub_card, fg_color="transparent")
+        sub_foot.grid(row=2, column=0, sticky="ew", padx=10, pady=(0, 8))
+        sub_foot.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            sub_foot,
+            text="Tip: 1-to-1 word edits keep exact word timestamps; split or merged words subdivide/merge spans smoothly.",
+            text_color=TEXT_DIM,
+            font=ctk.CTkFont(size=11),
+        ).grid(row=0, column=0, sticky="w")
+        self._revert_words_btn = ctk.CTkButton(
+            sub_foot,
+            text="Revert Transcript Backup",
+            height=24,
+            width=158,
+            fg_color=BTN_SECONDARY,
+            hover_color=BTN_SECONDARY_HOVER,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            font=ctk.CTkFont(size=11),
+            command=self._on_revert_words_backup,
+        )
+        self._revert_words_btn.grid(row=0, column=1, sticky="e")
+
+        # --- Section D: Metadata Fields ---
+        meta_card = ctk.CTkFrame(
+            insp, fg_color=BG_CONSOLE, corner_radius=8, border_width=1, border_color=BORDER_SUBTLE
+        )
+        meta_card.grid(row=3, column=0, sticky="ew", padx=6, pady=(0, 6))
+        meta_card.grid_columnconfigure(0, weight=1)
+        meta_card.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            meta_card,
+            text="CLIP & SOCIAL METADATA",
+            text_color=TEXT_MUTED,
+            font=ctk.CTkFont(size=11, weight="bold"),
+        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=10, pady=(8, 4))
+
+        # Row 1: Title (slug) + Cover Headline
+        slug_cell = ctk.CTkFrame(meta_card, fg_color="transparent")
+        slug_cell.grid(row=1, column=0, sticky="ew", padx=(10, 5), pady=3)
+        slug_cell.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            slug_cell, text="Title (slug)", text_color=TEXT_MUTED, font=ctk.CTkFont(size=11)
+        ).grid(row=0, column=0, sticky="w")
+        slug_entry = ctk.CTkEntry(
+            slug_cell,
+            textvariable=self.slug_var,
+            height=30,
+            fg_color=BG_INPUT,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family="DejaVu Sans Mono", size=12),
+        )
+        slug_entry.grid(row=1, column=0, sticky="ew")
+        slug_entry.bind("<FocusOut>", lambda _e: self._on_metadata_changed(refresh_row=True))
+        slug_entry.bind("<Return>", lambda _e: self._on_metadata_changed(refresh_row=True))
+
+        cover_cell = ctk.CTkFrame(meta_card, fg_color="transparent")
+        cover_cell.grid(row=1, column=1, sticky="ew", padx=(5, 10), pady=3)
+        cover_cell.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            cover_cell, text="Cover Headline (2–6 words)", text_color=TEXT_MUTED, font=ctk.CTkFont(size=11)
+        ).grid(row=0, column=0, sticky="w")
+        cover_entry = ctk.CTkEntry(
+            cover_cell,
+            textvariable=self.cover_var,
+            height=30,
+            fg_color=BG_INPUT,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+        )
+        cover_entry.grid(row=1, column=0, sticky="ew")
+        cover_entry.bind("<FocusOut>", lambda _e: self._on_metadata_changed())
+
+        # Row 2: Hook + Post Title
+        hook_cell = ctk.CTkFrame(meta_card, fg_color="transparent")
+        hook_cell.grid(row=2, column=0, sticky="ew", padx=(10, 5), pady=3)
+        hook_cell.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            hook_cell, text="Caption Hook", text_color=TEXT_MUTED, font=ctk.CTkFont(size=11)
+        ).grid(row=0, column=0, sticky="w")
+        hook_entry = ctk.CTkEntry(
+            hook_cell,
+            textvariable=self.hook_var,
+            height=30,
+            fg_color=BG_INPUT,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+        )
+        hook_entry.grid(row=1, column=0, sticky="ew")
+        hook_entry.bind("<FocusOut>", lambda _e: self._on_metadata_changed())
+
+        ptitle_cell = ctk.CTkFrame(meta_card, fg_color="transparent")
+        ptitle_cell.grid(row=2, column=1, sticky="ew", padx=(5, 10), pady=3)
+        ptitle_cell.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            ptitle_cell, text="Post Title (TikTok / Reels / Shorts)", text_color=TEXT_MUTED, font=ctk.CTkFont(size=11)
+        ).grid(row=0, column=0, sticky="w")
+        ptitle_entry = ctk.CTkEntry(
+            ptitle_cell,
+            textvariable=self.post_title_var,
+            height=30,
+            fg_color=BG_INPUT,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+        )
+        ptitle_entry.grid(row=1, column=0, sticky="ew")
+        ptitle_entry.bind("<KeyRelease>", lambda _e: self._update_caption_counter())
+        ptitle_entry.bind("<FocusOut>", lambda _e: self._on_metadata_changed())
+
+        # Row 3: Description
+        desc_cell = ctk.CTkFrame(meta_card, fg_color="transparent")
+        desc_cell.grid(row=3, column=0, columnspan=2, sticky="ew", padx=10, pady=3)
+        desc_cell.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            desc_cell, text="Description", text_color=TEXT_MUTED, font=ctk.CTkFont(size=11)
+        ).grid(row=0, column=0, sticky="w")
+        self._desc_box = ctk.CTkTextbox(
+            desc_cell,
+            height=64,
+            fg_color=BG_INPUT,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+            wrap="word",
+            font=ctk.CTkFont(size=12),
+        )
+        self._desc_box.grid(row=1, column=0, sticky="ew")
+        self._desc_box.bind("<KeyRelease>", lambda _e: self._update_caption_counter())
+        self._desc_box.bind("<FocusOut>", lambda _e: self._on_metadata_changed())
+
+        # Row 4: Hashtags
+        tags_cell = ctk.CTkFrame(meta_card, fg_color="transparent")
+        tags_cell.grid(row=4, column=0, columnspan=2, sticky="ew", padx=10, pady=(3, 10))
+        tags_cell.grid_columnconfigure(0, weight=1)
+        tags_hdr = ctk.CTkFrame(tags_cell, fg_color="transparent")
+        tags_hdr.grid(row=0, column=0, sticky="ew")
+        tags_hdr.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            tags_hdr, text="Hashtags", text_color=TEXT_MUTED, font=ctk.CTkFont(size=11)
+        ).grid(row=0, column=0, sticky="w")
+        self._caption_len_label = ctk.CTkLabel(
+            tags_hdr, text="0 / 2200 chars", text_color=TEXT_DIM, font=ctk.CTkFont(size=11)
+        )
+        self._caption_len_label.grid(row=0, column=1, sticky="e")
+
+        tags_entry = ctk.CTkEntry(
+            tags_cell,
+            textvariable=self.hashtags_var,
+            height=30,
+            fg_color=BG_INPUT,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+        )
+        tags_entry.grid(row=1, column=0, sticky="ew")
+        tags_entry.bind("<KeyRelease>", lambda _e: self._update_caption_counter())
+        tags_entry.bind("<FocusOut>", lambda _e: self._on_metadata_changed())
+
+    # ------------------------------------------------------------------ session & workspace management
+    def _current_session(self) -> _WorkspaceReviewSession | None:
+        if self._active_target is None:
+            return None
+        return self._sessions.get(self._active_target.workspace.resolve())
+
+    def _load_or_get_session(
+        self, target: review_utils.WorkspaceTarget, *, force_reload: bool = False
+    ) -> _WorkspaceReviewSession:
+        key = target.workspace.resolve()
+        if not force_reload and key in self._sessions:
+            return self._sessions[key]
+        cfg = self._app._load_config()
+        lang = self._app.lang_var.get() or cfg.get("whisper", {}).get("language", "en")
+        bundle = review_utils.load_review_bundle(target.workspace, cfg, lang=lang)
+        vid_dur = review_utils.probe_video_duration(bundle.source_path) if bundle.source_path.exists() else None
+        sess = _WorkspaceReviewSession(
+            target=target,
+            clips=copy.deepcopy(bundle.clips),
+            words=copy.deepcopy(bundle.words),
+            orig_clips_json=json.dumps(bundle.clips, sort_keys=True, ensure_ascii=False),
+            orig_words=copy.deepcopy(bundle.words),
+            source_path=bundle.source_path,
+            video_duration=vid_dur,
+            has_words_backup=bundle.has_words_backup,
+            selected_idx=0 if bundle.clips else -1,
+        )
+        self._sessions[key] = sess
+        return sess
+
+    def _activate_target(self, target: review_utils.WorkspaceTarget, *, force_reload: bool = False) -> None:
+        self._stop_playback()
+        if self._active_target is not None and not force_reload:
+            self._commit_current_inspector(commit_words=True)
+        try:
+            sess = self._load_or_get_session(target, force_reload=force_reload)
+        except Exception as exc:
+            messagebox.showerror("Load Workspace Failed", str(exc), parent=self)
+            return
+        self._active_target = target
+        self.ws_selector_var.set(target.label)
+        self._revert_words_btn.configure(state="normal" if sess.has_words_backup else "disabled")
+        self._rebuild_clip_list()
+        if sess.clips:
+            idx = max(0, min(sess.selected_idx, len(sess.clips) - 1))
+            self._select_clip(idx, commit_previous=False)
+        else:
+            self._clear_inspector_empty()
+        self._refresh_summary_banner()
+
+    def _on_switch_workspace_label(self, label: str) -> None:
+        target = self._target_by_label.get(label)
+        if target is None or target == self._active_target:
+            return
+        self._activate_target(target, force_reload=False)
+
+    def _on_reload_workspace(self) -> None:
+        if self._active_target is None:
+            return
+        self._commit_current_inspector(commit_words=True)
+        sess = self._current_session()
+        if sess is not None and sess.is_dirty():
+            ok = messagebox.askyesno(
+                "Discard Unsaved Edits?",
+                "Reloading from disk will discard unsaved edits in this workspace. Continue?",
+                parent=self,
+            )
+            if not ok:
+                return
+        self._activate_target(self._active_target, force_reload=True)
+        self._set_feedback("Reloaded clips.json and words.json from disk.", TEXT_MUTED)
+
+    def _refresh_summary_banner(self) -> None:
+        sess = self._current_session()
+        if sess is None:
+            self._summary_label.configure(text="No workspace loaded")
+            self._left_count_badge.configure(text="0 clips")
+            return
+        total = len(sess.clips)
+        approved = sum(1 for c in sess.clips if c.get("enabled", True) is not False)
+        src_status = "source.mp4 ready" if sess.source_path.exists() else "source.mp4 missing (media cache cleaned)"
+        dirty_count = sum(1 for s in self._sessions.values() if s.is_dirty())
+        dirty_tag = f"  •  {dirty_count} workspace(s) with unsaved edits" if dirty_count else ""
+        self._summary_label.configure(
+            text=f"{approved} / {total} approved  •  {len(sess.words)} words  •  {src_status}{dirty_tag}"
+        )
+        self._left_count_badge.configure(text=f"{approved}/{total} approved")
+
+    # ------------------------------------------------------------------ clip list & bulk operations
+    @staticmethod
+    def _score_badge_colors(score: float | None) -> tuple[str, str]:
+        if score is None:
+            return ("#232938", TEXT_MUTED)
+        if score >= 7.5:
+            return ("#064e3b", "#34d399")
+        if score >= 6.0:
+            return ("#1e3a8a", "#60a5fa")
+        return ("#78350f", "#fbbf24")
+
+    def _rebuild_clip_list(self) -> None:
+        for child in self._clip_list_scroll.winfo_children():
+            child.destroy()
+        self._clip_row_widgets.clear()
+
+        sess = self._current_session()
+        if sess is None or not sess.clips:
+            ctk.CTkLabel(
+                self._clip_list_scroll,
+                text="No clips in this workspace.",
+                text_color=TEXT_DIM,
+                font=ctk.CTkFont(size=12),
+            ).grid(row=0, column=0, pady=24)
+            return
+
+        cfg = self._app._load_config()
+        ccfg = cfg.get("clips", {})
+        min_s = float(ccfg.get("min_seconds", 15))
+        max_s = float(ccfg.get("max_seconds", 60))
+
+        for idx, clip in enumerate(sess.clips):
+            enabled = clip.get("enabled", True) is not False
+            is_sel = idx == sess.selected_idx
+            row_card = ctk.CTkFrame(
+                self._clip_list_scroll,
+                fg_color="#1c2536" if is_sel else BG_CARD,
+                corner_radius=8,
+                border_width=2 if is_sel else 1,
+                border_color=BTN_PRIMARY if is_sel else BORDER_SUBTLE,
+            )
+            row_card.grid(row=idx, column=0, sticky="ew", padx=4, pady=3)
+            row_card.grid_columnconfigure(1, weight=1)
+
+            chk_var = tk.BooleanVar(value=enabled)
+            chk = ctk.CTkCheckBox(
+                row_card,
+                text="Approved" if enabled else "Skipped",
+                variable=chk_var,
+                width=86,
+                checkbox_width=18,
+                checkbox_height=18,
+                fg_color=BTN_TEAL,
+                hover_color=BTN_TEAL_HOVER,
+                border_color=BORDER_INPUT,
+                text_color="#34d399" if enabled else TEXT_DIM,
+                font=ctk.CTkFont(size=11, weight="bold"),
+            )
+            chk.configure(command=lambda i=idx, v=chk_var: self._on_toggle_clip_enabled(i, v.get()))
+            chk.grid(row=0, column=0, padx=(8, 4), pady=(7, 2), sticky="w")
+
+            meta_right = ctk.CTkFrame(row_card, fg_color="transparent")
+            meta_right.grid(row=0, column=1, sticky="e", padx=8, pady=(7, 2))
+
+            t0, t1 = clip_finder.clip_bounds(clip, cfg)
+            dur = max(0.0, t1 - t0)
+            dur_ok = min_s <= dur <= max_s
+            dur_lbl = ctk.CTkLabel(
+                meta_right,
+                text=f"{dur:.1f}s",
+                text_color=TEXT_MUTED if dur_ok else "#f87171",
+                font=ctk.CTkFont(family="DejaVu Sans Mono", size=11, weight="bold"),
+            )
+            dur_lbl.grid(row=0, column=0, padx=(0, 6))
+
+            score_val = clip.get("score")
+            s_bg, s_fg = self._score_badge_colors(score_val)
+            score_txt = f"★ {float(score_val):.1f}" if score_val is not None else "—"
+            score_lbl = ctk.CTkLabel(
+                meta_right,
+                text=score_txt,
+                fg_color=s_bg,
+                text_color=s_fg,
+                corner_radius=5,
+                padx=6,
+                pady=1,
+                font=ctk.CTkFont(size=11, weight="bold"),
+            )
+            score_lbl.grid(row=0, column=1)
+
+            slug_txt = f"#{idx + 1:02d}  {clip.get('title', 'untitled')}"
+            title_lbl = ctk.CTkLabel(
+                row_card,
+                text=slug_txt if len(slug_txt) <= 42 else f"{slug_txt[:39]}...",
+                text_color=TEXT_PRIMARY if enabled else TEXT_DIM,
+                anchor="w",
+                font=ctk.CTkFont(family="DejaVu Sans Mono", size=12, weight="bold" if is_sel else "normal"),
+            )
+            title_lbl.grid(row=1, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 7))
+
+            for widget in (row_card, meta_right, dur_lbl, score_lbl, title_lbl):
+                widget.bind("<Button-1>", lambda _e, i=idx: self._select_clip(i, commit_previous=True))
+
+            self._clip_row_widgets.append(
+                {
+                    "card": row_card,
+                    "chk": chk,
+                    "chk_var": chk_var,
+                    "dur_lbl": dur_lbl,
+                    "title_lbl": title_lbl,
+                }
+            )
+
+    def _refresh_single_row(self, idx: int) -> None:
+        sess = self._current_session()
+        if sess is None or not (0 <= idx < len(self._clip_row_widgets)) or not (0 <= idx < len(sess.clips)):
+            return
+        cfg = self._app._load_config()
+        ccfg = cfg.get("clips", {})
+        min_s, max_s = float(ccfg.get("min_seconds", 15)), float(ccfg.get("max_seconds", 60))
+        clip = sess.clips[idx]
+        w = self._clip_row_widgets[idx]
+        enabled = clip.get("enabled", True) is not False
+        is_sel = idx == sess.selected_idx
+
+        w["card"].configure(
+            fg_color="#1c2536" if is_sel else BG_CARD,
+            border_width=2 if is_sel else 1,
+            border_color=BTN_PRIMARY if is_sel else BORDER_SUBTLE,
+        )
+        w["chk_var"].set(enabled)
+        w["chk"].configure(
+            text="Approved" if enabled else "Skipped",
+            text_color="#34d399" if enabled else TEXT_DIM,
+        )
+        t0, t1 = clip_finder.clip_bounds(clip, cfg)
+        dur = max(0.0, t1 - t0)
+        w["dur_lbl"].configure(
+            text=f"{dur:.1f}s",
+            text_color=TEXT_MUTED if (min_s <= dur <= max_s) else "#f87171",
+        )
+        slug_txt = f"#{idx + 1:02d}  {clip.get('title', 'untitled')}"
+        w["title_lbl"].configure(
+            text=slug_txt if len(slug_txt) <= 42 else f"{slug_txt[:39]}...",
+            text_color=TEXT_PRIMARY if enabled else TEXT_DIM,
+            font=ctk.CTkFont(family="DejaVu Sans Mono", size=12, weight="bold" if is_sel else "normal"),
+        )
+
+    def _on_toggle_clip_enabled(self, idx: int, enabled: bool) -> None:
+        sess = self._current_session()
+        if sess is None or not (0 <= idx < len(sess.clips)):
+            return
+        sess.clips[idx]["enabled"] = bool(enabled)
+        self._refresh_single_row(idx)
+        self._refresh_summary_banner()
+
+    def _on_approve_all(self) -> None:
+        sess = self._current_session()
+        if sess is None or not sess.clips:
+            return
+        for idx, clip in enumerate(sess.clips):
+            clip["enabled"] = True
+            self._refresh_single_row(idx)
+        self._refresh_summary_banner()
+        self._set_feedback(f"Approved all {len(sess.clips)} clips.", "#34d399")
+
+    def _on_reject_below_score(self) -> None:
+        sess = self._current_session()
+        if sess is None or not sess.clips:
+            return
+        try:
+            threshold = float(self.reject_threshold_var.get().strip())
+        except ValueError:
+            messagebox.showwarning("Invalid Score", "Enter a numeric score threshold (e.g. 6.5).", parent=self)
+            return
+        rejected = 0
+        for idx, clip in enumerate(sess.clips):
+            sc = clip.get("score")
+            if sc is not None and float(sc) < threshold:
+                clip["enabled"] = False
+                rejected += 1
+                self._refresh_single_row(idx)
+        self._refresh_summary_banner()
+        self._set_feedback(f"Marked {rejected} clip(s) below score {threshold:.1f} as Skipped.", "#fbbf24")
+
+    def _on_delete_rejected(self) -> None:
+        sess = self._current_session()
+        if sess is None or not sess.clips:
+            return
+        self._commit_current_inspector(commit_words=True)
+        rejected_count = sum(1 for c in sess.clips if c.get("enabled", True) is False)
+        if rejected_count == 0:
+            self._set_feedback("No skipped/rejected clips to delete.", TEXT_MUTED)
+            return
+        if rejected_count == len(sess.clips):
+            ok = messagebox.askyesno(
+                "Delete All Clips?",
+                f"All {rejected_count} clips are currently marked Skipped. Remove all clips from this workspace?",
+                parent=self,
+            )
+        else:
+            ok = messagebox.askyesno(
+                "Delete Rejected Clips",
+                f"Remove {rejected_count} skipped clip(s) from this workspace's clip list?",
+                parent=self,
+            )
+        if not ok:
+            return
+        sess.clips = [c for c in sess.clips if c.get("enabled", True) is not False]
+        sess.selected_idx = min(max(0, sess.selected_idx), len(sess.clips) - 1) if sess.clips else -1
+        self._rebuild_clip_list()
+        if sess.clips:
+            self._select_clip(sess.selected_idx, commit_previous=False)
+        else:
+            self._clear_inspector_empty()
+        self._refresh_summary_banner()
+        self._set_feedback(f"Removed {rejected_count} skipped clip(s) (click Save to persist).", "#60a5fa")
+
+    # ------------------------------------------------------------------ inspector selection & editing
+    def _clear_inspector_empty(self) -> None:
+        self._loading_inspector = True
+        try:
+            self._loaded_clip_bounds = None
+            self._loaded_transcript_text = ""
+            for var in (
+                self.start_var,
+                self.end_var,
+                self.slug_var,
+                self.cover_var,
+                self.hook_var,
+                self.post_title_var,
+                self.hashtags_var,
+            ):
+                var.set("")
+            self._transcript_box.delete("1.0", "end")
+            self._desc_box.delete("1.0", "end")
+            self._duration_badge.configure(text="Duration: --", fg_color="#232938", text_color=TEXT_MUTED)
+            self._word_count_label.configure(text="0 words")
+            self._caption_len_label.configure(text="0 / 2200 chars")
+            for idx, name in enumerate(("START FRAME", "MID FRAME", "END FRAME")):
+                self._thumb_labels[idx].configure(image=None, text="No clip selected")
+                self._thumb_captions[idx].configure(text=name)
+        finally:
+            self._loading_inspector = False
+
+    def _select_clip(self, idx: int, *, commit_previous: bool = True) -> None:
+        sess = self._current_session()
+        if sess is None or not (0 <= idx < len(sess.clips)):
+            return
+        if commit_previous and sess.selected_idx != idx and 0 <= sess.selected_idx < len(sess.clips):
+            self._commit_current_inspector(commit_words=True)
+        self._stop_playback()
+
+        prev_idx = sess.selected_idx
+        sess.selected_idx = idx
+        if 0 <= prev_idx < len(self._clip_row_widgets):
+            self._refresh_single_row(prev_idx)
+        self._refresh_single_row(idx)
+
+        clip = sess.clips[idx]
+        cfg = self._app._load_config()
+        t0, t1 = clip_finder.clip_bounds(clip, cfg)
+        spoken_text = review_utils.format_clip_transcript(sess.words, t0, t1)
+
+        self._loading_inspector = True
+        try:
+            self._loaded_clip_bounds = (t0, t1)
+            self._loaded_transcript_text = spoken_text
+
+            self.start_var.set(str(clip.get("start", "")))
+            self.end_var.set(str(clip.get("end", "")))
+            self._start_entry.configure(border_color=BORDER_INPUT)
+            self._end_entry.configure(border_color=BORDER_INPUT)
+
+            self.slug_var.set(str(clip.get("title", "")))
+            self.cover_var.set(str(clip.get("cover", "")))
+            self.hook_var.set(str(clip.get("hook", "")))
+            self.post_title_var.set(str(clip.get("post_title", "")))
+            tags = clip_finder.normalize_hashtags(clip.get("hashtags"), max_tags=12)
+            self.hashtags_var.set(" ".join(tags))
+
+            self._transcript_box.delete("1.0", "end")
+            if spoken_text:
+                self._transcript_box.insert("1.0", spoken_text)
+
+            self._desc_box.delete("1.0", "end")
+            if clip.get("description"):
+                self._desc_box.insert("1.0", str(clip["description"]))
+
+            self._refresh_duration_badge(t0, t1, cfg)
+            self._update_word_counter(spoken_text)
+            self._update_caption_counter()
+        finally:
+            self._loading_inspector = False
+
+        self._schedule_thumbnails_refresh(t0, t1)
+
+    def _refresh_duration_badge(self, t0: float, t1: float, cfg: dict) -> None:
+        ccfg = cfg.get("clips", {})
+        min_s = float(ccfg.get("min_seconds", 15))
+        max_s = float(ccfg.get("max_seconds", 60))
+        dur = t1 - t0
+        if dur <= 0 or dur < min_s or dur > max_s:
+            self._duration_badge.configure(
+                text=f"Duration: {dur:.1f}s  (target {min_s:.0f}–{max_s:.0f}s)",
+                fg_color="#7f1d1d",
+                text_color="#f87171",
+            )
+        else:
+            self._duration_badge.configure(
+                text=f"Duration: {dur:.1f}s  ({min_s:.0f}–{max_s:.0f}s)",
+                fg_color="#064e3b",
+                text_color="#34d399",
+            )
+
+    def _update_word_counter(self, text: str | None = None) -> None:
+        raw = self._transcript_box.get("1.0", "end-1c") if text is None else text
+        n_words = len(review_utils.tokenize_transcript_text(raw))
+        self._word_count_label.configure(text=f"{n_words} word{'s' if n_words != 1 else ''} in window")
+
+    def _update_caption_counter(self) -> None:
+        preview_clip = {
+            "post_title": " ".join(self.post_title_var.get().split()).strip(),
+            "description": " ".join(self._desc_box.get("1.0", "end-1c").split()).strip(),
+            "hashtags": clip_finder.normalize_hashtags(self.hashtags_var.get(), max_tags=12),
+        }
+        cap = clip_finder.compose_tiktok_caption(preview_clip)
+        u16_len = len(cap.encode("utf-16-le")) // 2
+        color = "#f87171" if u16_len > 2200 else TEXT_DIM
+        self._caption_len_label.configure(text=f"{u16_len} / 2200 chars", text_color=color)
+
+    def _on_transcript_key_release(self, _event: tk.Event | None = None) -> None:
+        if not self._loading_inspector:
+            self._update_word_counter()
+
+    def _on_metadata_changed(self, *, refresh_row: bool = False) -> None:
+        if self._loading_inspector:
+            return
+        self._commit_current_inspector(commit_words=False)
+        sess = self._current_session()
+        if refresh_row and sess is not None and 0 <= sess.selected_idx < len(sess.clips):
+            self.slug_var.set(sess.clips[sess.selected_idx]["title"])
+            self._refresh_single_row(sess.selected_idx)
+        self._refresh_summary_banner()
+
+    def _commit_current_inspector(self, *, commit_words: bool = True) -> bool:
+        """Flush active right-panel widgets into the selected clip dict and working words list."""
+        if self._loading_inspector:
+            return True
+        sess = self._current_session()
+        if sess is None or not (0 <= sess.selected_idx < len(sess.clips)):
+            return True
+
+        clip = sess.clips[sess.selected_idx]
+        start_raw = self.start_var.get().strip()
+        end_raw = self.end_var.get().strip()
+        try:
+            s_val = clip_finder.parse_hms(start_raw)
+            e_val = clip_finder.parse_hms(end_raw)
+            if s_val < 0 or e_val <= s_val:
+                raise ValueError("End timestamp must be greater than Start timestamp")
+        except ValueError:
+            self._start_entry.configure(border_color=BTN_DANGER)
+            self._end_entry.configure(border_color=BTN_DANGER)
+            return False
+
+        self._start_entry.configure(border_color=BORDER_INPUT)
+        self._end_entry.configure(border_color=BORDER_INPUT)
+
+        if commit_words and self._loaded_clip_bounds is not None:
+            edited_text = " ".join(self._transcript_box.get("1.0", "end-1c").split())
+            if edited_text != self._loaded_transcript_text:
+                old_t0, old_t1 = self._loaded_clip_bounds
+                sess.words, changed = review_utils.patch_words_in_memory(
+                    sess.words, old_t0, old_t1, edited_text
+                )
+                if changed:
+                    self._loaded_transcript_text = review_utils.format_clip_transcript(
+                        sess.words, old_t0, old_t1
+                    )
+
+        clip["start"] = start_raw
+        clip["end"] = end_raw
+        clip["title"] = clip_finder._slug(self.slug_var.get(), f"clip_{sess.selected_idx + 1:02d}")
+        clip["cover"] = " ".join(self.cover_var.get().split()).strip()
+        clip["hook"] = " ".join(self.hook_var.get().split()).strip() or clip["title"].replace("_", " ")
+        clip["post_title"] = " ".join(self.post_title_var.get().split()).strip()
+        clip["description"] = " ".join(self._desc_box.get("1.0", "end-1c").split()).strip()
+        clip["hashtags"] = clip_finder.normalize_hashtags(self.hashtags_var.get(), max_tags=12)
+
+        cfg = self._app._load_config()
+        self._loaded_clip_bounds = clip_finder.clip_bounds(clip, cfg)
+        self._refresh_summary_banner()
+        return True
+
+    # ------------------------------------------------------------------ trim nudging & live thumbnails
+    def _on_nudge(self, field: str, delta: float) -> None:
+        sess = self._current_session()
+        if sess is None or not (0 <= sess.selected_idx < len(sess.clips)):
+            return
+        # Commit any in-progress word fixes on the previous window before shifting bounds
+        self._commit_current_inspector(commit_words=True)
+
+        clip = sess.clips[sess.selected_idx]
+        cfg = self._app._load_config()
+        new_stamp, t0, t1 = review_utils.nudge_timestamp(
+            clip, field, delta, cfg, max_duration=sess.video_duration
+        )
+        clip[field] = new_stamp
+
+        self._loading_inspector = True
+        try:
+            if field == "start":
+                self.start_var.set(new_stamp)
+            else:
+                self.end_var.set(new_stamp)
+            self._start_entry.configure(border_color=BORDER_INPUT)
+            self._end_entry.configure(border_color=BORDER_INPUT)
+            self._apply_window_bounds_refresh(sess, t0, t1, cfg)
+        finally:
+            self._loading_inspector = False
+
+        self._refresh_single_row(sess.selected_idx)
+        self._refresh_summary_banner()
+        self._schedule_thumbnails_refresh(t0, t1)
+
+    def _on_manual_timestamp_edit(self, field: str) -> None:
+        if self._loading_inspector:
+            return
+        sess = self._current_session()
+        if sess is None or not (0 <= sess.selected_idx < len(sess.clips)):
+            return
+        raw_start = self.start_var.get().strip()
+        raw_end = self.end_var.get().strip()
+        try:
+            s_val = clip_finder.parse_hms(raw_start)
+            e_val = clip_finder.parse_hms(raw_end)
+            if s_val < 0 or e_val <= s_val:
+                raise ValueError
+        except ValueError:
+            entry = self._start_entry if field == "start" else self._end_entry
+            entry.configure(border_color=BTN_DANGER)
+            return
+
+        # Commit pending word edits on the old bounds before moving to new manual bounds
+        if self._loaded_clip_bounds is not None:
+            edited_text = " ".join(self._transcript_box.get("1.0", "end-1c").split())
+            if edited_text != self._loaded_transcript_text:
+                old_t0, old_t1 = self._loaded_clip_bounds
+                sess.words, _ = review_utils.patch_words_in_memory(
+                    sess.words, old_t0, old_t1, edited_text
+                )
+
+        clip = sess.clips[sess.selected_idx]
+        if clip.get("start") == raw_start and clip.get("end") == raw_end:
+            self._start_entry.configure(border_color=BORDER_INPUT)
+            self._end_entry.configure(border_color=BORDER_INPUT)
+            return
+
+        clip["start"] = raw_start
+        clip["end"] = raw_end
+        cfg = self._app._load_config()
+        t0, t1 = clip_finder.clip_bounds(clip, cfg)
+
+        self._loading_inspector = True
+        try:
+            self._start_entry.configure(border_color=BORDER_INPUT)
+            self._end_entry.configure(border_color=BORDER_INPUT)
+            self._apply_window_bounds_refresh(sess, t0, t1, cfg)
+        finally:
+            self._loading_inspector = False
+
+        self._refresh_single_row(sess.selected_idx)
+        self._refresh_summary_banner()
+        self._schedule_thumbnails_refresh(t0, t1)
+
+    def _apply_window_bounds_refresh(
+        self, sess: _WorkspaceReviewSession, t0: float, t1: float, cfg: dict
+    ) -> None:
+        spoken_text = review_utils.format_clip_transcript(sess.words, t0, t1)
+        self._loaded_clip_bounds = (t0, t1)
+        self._loaded_transcript_text = spoken_text
+        self._transcript_box.delete("1.0", "end")
+        if spoken_text:
+            self._transcript_box.insert("1.0", spoken_text)
+        self._refresh_duration_badge(t0, t1, cfg)
+        self._update_word_counter(spoken_text)
+
+    def _schedule_thumbnails_refresh(self, t0: float, t1: float) -> None:
+        if self._thumb_debounce_id is not None:
+            self.after_cancel(self._thumb_debounce_id)
+            self._thumb_debounce_id = None
+        self._thumb_debounce_id = self.after(95, lambda: self._start_thumbnails_worker(t0, t1))
+
+    def _start_thumbnails_worker(self, t0: float, t1: float) -> None:
+        self._thumb_debounce_id = None
+        sess = self._current_session()
+        if sess is None:
+            return
+        self._thumb_req_id += 1
+        req_id = self._thumb_req_id
+        src = sess.source_path
+        mid = 0.5 * (t0 + t1)
+        end_sample = max(t0, t1 - 0.06)
+        stamps = (
+            ("START", t0),
+            ("MID", mid),
+            ("END", end_sample),
+        )
+        for idx, (tag, sec) in enumerate(stamps):
+            self._thumb_captions[idx].configure(text=f"{tag} • {clip_finder.fmt_time(sec)}")
+
+        if not src.exists():
+            for lbl in self._thumb_labels:
+                lbl.configure(image=None, text="source.mp4 not cached")
+            return
+
+        def _worker() -> None:
+            pil_frames = [
+                review_utils.grab_frame_at(src, sec, size=self.THUMB_SIZE) for _, sec in stamps
+            ]
+
+            def _apply() -> None:
+                if not self.winfo_exists() or req_id != self._thumb_req_id:
+                    return
+                for idx, pil_img in enumerate(pil_frames):
+                    if pil_img is not None:
+                        ctk_img = ctk.CTkImage(
+                            light_image=pil_img, dark_image=pil_img, size=self.THUMB_SIZE
+                        )
+                        self._thumb_images[idx] = ctk_img
+                        self._thumb_labels[idx].configure(image=ctk_img, text="")
+                    else:
+                        self._thumb_images[idx] = None
+                        self._thumb_labels[idx].configure(image=None, text="Frame unavailable")
+
+            self.after(0, _apply)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    # ------------------------------------------------------------------ audio+video segment preview
+    def _on_toggle_playback(self) -> None:
+        if self._preview_handle is not None and self._preview_handle.is_running():
+            self._stop_playback()
+            return
+        sess = self._current_session()
+        if sess is None or not (0 <= sess.selected_idx < len(sess.clips)):
+            return
+        if not self._commit_current_inspector(commit_words=False):
+            messagebox.showwarning("Invalid Timestamps", "Fix Start/End timestamps before playing.", parent=self)
+            return
+        if not sess.source_path.exists():
+            messagebox.showwarning(
+                "Source Video Missing",
+                f"{sess.source_path} is not present on disk (heavy media cache may have been cleaned).",
+                parent=self,
+            )
+            return
+        clip = sess.clips[sess.selected_idx]
+        cfg = self._app._load_config()
+        t0, t1 = clip_finder.clip_bounds(clip, cfg)
+        try:
+            self._preview_handle = review_utils.launch_clip_preview(
+                sess.source_path,
+                t0,
+                t1,
+                workspace=sess.target.workspace,
+                title=f"Clip #{sess.selected_idx + 1:02d} — {clip['title']}",
+            )
+            if self._preview_handle.mode == "ffplay":
+                self._play_btn.configure(
+                    text="■  Stop Playback",
+                    fg_color=BTN_DANGER,
+                    hover_color=BTN_DANGER_HOVER,
+                )
+            else:
+                self._set_feedback("Opened fast preview snippet via xdg-open.", "#60a5fa")
+        except Exception as exc:
+            messagebox.showerror("Preview Error", str(exc), parent=self)
+
+    def _stop_playback(self) -> None:
+        if self._preview_handle is not None:
+            review_utils.stop_clip_preview(self._preview_handle)
+            self._preview_handle = None
+        if self.winfo_exists():
+            self._play_btn.configure(
+                text="▶  Play Segment (Audio+Video)",
+                fg_color=BTN_TEAL,
+                hover_color=BTN_TEAL_HOVER,
+            )
+
+    def _schedule_preview_poll(self) -> None:
+        if not self.winfo_exists():
+            return
+        if self._preview_handle is not None and not self._preview_handle.is_running():
+            self._preview_handle = None
+            self._play_btn.configure(
+                text="▶  Play Segment (Audio+Video)",
+                fg_color=BTN_TEAL,
+                hover_color=BTN_TEAL_HOVER,
+            )
+        self._preview_poll_id = self.after(260, self._schedule_preview_poll)
+
+    # ------------------------------------------------------------------ transcript correction & social copy
+    def _open_global_replace_dialog(self) -> None:
+        if self._current_session() is None:
+            return
+        selected_text = ""
+        try:
+            selected_text = self._transcript_box.get("sel.first", "sel.last").strip()
+        except tk.TclError:
+            selected_text = ""
+        if self._replace_dialog is not None and self._replace_dialog.winfo_exists():
+            if selected_text:
+                self._replace_dialog.find_var.set(selected_text)
+            self._replace_dialog.lift()
+            self._replace_dialog.focus_force()
+            return
+        self._replace_dialog = GlobalReplaceDialog(self, initial_find=selected_text)
+
+    def apply_global_replace(
+        self, find_text: str, replace_text: str, *, match_case: bool, whole_word: bool
+    ) -> None:
+        sess = self._current_session()
+        if sess is None:
+            return
+        self._commit_current_inspector(commit_words=True)
+        summary, new_clips, new_words = review_utils.global_find_replace(
+            sess.target.workspace,
+            find_text,
+            replace_text,
+            match_case=match_case,
+            whole_word=whole_word,
+            clips_in_memory=sess.clips,
+            words_in_memory=sess.words,
+            persist=False,
+        )
+        if summary.words_replaced == 0 and summary.clips_fields_updated == 0 and summary.transcript_lines_updated == 0:
+            self._set_feedback(f"No matches found for {find_text!r}.", "#fbbf24")
+            return
+
+        sess.clips = new_clips
+        sess.words = new_words
+        sess.pending_global_replaces.append((find_text, replace_text, match_case, whole_word))
+        self._rebuild_clip_list()
+        if 0 <= sess.selected_idx < len(sess.clips):
+            self._select_clip(sess.selected_idx, commit_previous=False)
+        self._refresh_summary_banner()
+        self._set_feedback(
+            f"Replaced {summary.words_replaced} word(s), {summary.transcript_lines_updated} transcript line(s), "
+            f"and {summary.clips_fields_updated} clip metadata field(s) (click Save to persist).",
+            "#34d399",
+        )
+
+    def _on_revert_words_backup(self) -> None:
+        sess = self._current_session()
+        if sess is None or not sess.has_words_backup:
+            return
+        ok = messagebox.askyesno(
+            "Revert Transcript Backup",
+            "Restore original Whisper words.json and transcript.txt from words.original.json?",
+            parent=self,
+        )
+        if not ok:
+            return
+        if review_utils.revert_words_backup(sess.target.workspace):
+            raw_words = json.loads((sess.target.workspace / "words.json").read_text(encoding="utf-8"))
+            restored = sorted(
+                [
+                    {"word": str(w["word"]).strip(), "start": float(w["start"]), "end": float(w["end"])}
+                    for w in raw_words
+                    if isinstance(w, dict) and str(w.get("word", "")).strip()
+                ],
+                key=lambda item: item["start"],
+            )
+            sess.words = copy.deepcopy(restored)
+            sess.orig_words = copy.deepcopy(restored)
+            sess.pending_global_replaces.clear()
+            if 0 <= sess.selected_idx < len(sess.clips):
+                self._select_clip(sess.selected_idx, commit_previous=False)
+            self._refresh_summary_banner()
+            self._set_feedback("Restored original Whisper transcript from words.original.json ✓", "#34d399")
+
+    def _on_regenerate_social_from_text(self) -> None:
+        sess = self._current_session()
+        if sess is None or not (0 <= sess.selected_idx < len(sess.clips)):
+            return
+        if not self._commit_current_inspector(commit_words=True):
+            messagebox.showwarning("Invalid Timestamps", "Fix Start/End timestamps first.", parent=self)
+            return
+
+        fixed_text = " ".join(self._transcript_box.get("1.0", "end-1c").split()).strip()
+        if not fixed_text:
+            messagebox.showwarning("Empty Transcript", "Subtitle transcript box is empty.", parent=self)
+            return
+
+        self._regen_seed += 1
+        seed = self._regen_seed
+        target_idx = sess.selected_idx
+        target_ws = sess.target.workspace
+        clip_snapshot = copy.deepcopy(sess.clips[target_idx])
+        siblings_snapshot = copy.deepcopy(sess.clips)
+        cfg = self._app._load_config()
+        lang = self._app.lang_var.get() or cfg.get("whisper", {}).get("language", "en")
+
+        self._regen_copy_btn.configure(state="disabled", text="Regenerating...")
+        self._set_feedback("Regenerating social copy from corrected transcript text...", "#60a5fa")
+
+        def _worker() -> None:
+            err = ""
+            refreshed: dict = {}
+            try:
+                refreshed = review_utils.regenerate_clip_social(
+                    clip_snapshot,
+                    fixed_text,
+                    target_ws,
+                    cfg,
+                    sibling_clips=siblings_snapshot,
+                    lang=lang,
+                    variant_seed=seed,
+                    use_ollama=True,
+                )
+            except Exception as exc:
+                err = str(exc)
+
+            def _apply() -> None:
+                if not self.winfo_exists():
+                    return
+                self._regen_copy_btn.configure(
+                    state="normal", text="↻ Regenerate Social Copy from Fixed Text"
+                )
+                if err:
+                    self._set_feedback(f"Social copy error: {err}", "#f87171")
+                    return
+                cur_sess = self._sessions.get(target_ws.resolve())
+                if cur_sess is None or not (0 <= target_idx < len(cur_sess.clips)):
+                    return
+                dest = cur_sess.clips[target_idx]
+                for key in ("hook", "cover", "post_title", "description", "hashtags"):
+                    if refreshed.get(key):
+                        dest[key] = refreshed[key]
+                if self._current_session() is cur_sess and cur_sess.selected_idx == target_idx:
+                    self._select_clip(target_idx, commit_previous=False)
+                self._refresh_summary_banner()
+                self._set_feedback(
+                    "Regenerated Cover Headline, Hook, Post Title, Description & Hashtags ✓", "#34d399"
+                )
+
+            self.after(0, _apply)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    # ------------------------------------------------------------------ persistence & actions
+    def _set_feedback(self, message: str, color: str = TEXT_MUTED) -> None:
+        if self.winfo_exists():
+            self._feedback_label.configure(text=message, text_color=color)
+
+    def _has_any_unsaved_changes(self) -> bool:
+        self._commit_current_inspector(commit_words=True)
+        return any(s.is_dirty() for s in self._sessions.values())
+
+    def _persist_all_sessions(self) -> bool:
+        if not self._commit_current_inspector(commit_words=True):
+            messagebox.showerror(
+                "Invalid Timestamps",
+                "Please fix the highlighted Start / End timestamps (End must be after Start) before saving.",
+                parent=self,
+            )
+            return False
+
+        cfg = self._app._load_config()
+        out_dir = self._app._output_dir()
+        active_sess = self._current_session()
+        saved_workspaces = 0
+
+        for sess in self._sessions.values():
+            if not sess.is_dirty() and sess is not active_sess:
+                continue
+            try:
+                cleaned_clips = review_utils.save_review_state(
+                    sess.target.workspace,
+                    sess.clips,
+                    cfg,
+                    words=sess.words,
+                    old_words=sess.orig_words,
+                    output_dir=out_dir,
+                    stem_prefix=sess.target.stem_prefix,
+                    pending_transcript_replaces=sess.pending_global_replaces,
+                )
+                sess.clips = copy.deepcopy(cleaned_clips)
+                sess.orig_clips_json = json.dumps(sess.clips, sort_keys=True, ensure_ascii=False)
+                sess.orig_words = copy.deepcopy(sess.words)
+                sess.pending_global_replaces.clear()
+                sess.has_words_backup = (
+                    sess.target.workspace / review_utils.WORDS_BACKUP_FILENAME
+                ).exists()
+                saved_workspaces += 1
+            except Exception as exc:
+                messagebox.showerror(
+                    "Save Failed",
+                    f"Could not save {sess.target.label}:\n{exc}",
+                    parent=self,
+                )
+                return False
+
+        if active_sess is not None:
+            self._revert_words_btn.configure(
+                state="normal" if active_sess.has_words_backup else "disabled"
+            )
+            self._rebuild_clip_list()
+            if 0 <= active_sess.selected_idx < len(active_sess.clips):
+                self._select_clip(active_sess.selected_idx, commit_previous=False)
+        self._refresh_summary_banner()
+        self._app._append_log(
+            f"[gui] Saved reviewed clips & transcript edits across {max(1, saved_workspaces)} workspace(s).\n"
+        )
+        return True
+
+    def _on_save_only(self) -> None:
+        if self._persist_all_sessions():
+            sess = self._current_session()
+            approved = (
+                sum(1 for c in sess.clips if c.get("enabled", True) is not False)
+                if sess is not None
+                else 0
+            )
+            self._set_feedback(
+                f"Saved clips.json + words.json ({approved} approved clip(s) ready to render) ✓",
+                "#34d399",
+            )
+
+    def _on_save_and_render(self) -> None:
+        if self._app._proc is not None:
+            messagebox.showwarning(
+                "Process Busy",
+                "Another pipeline process is currently running. Stop it before starting Render.",
+                parent=self,
+            )
+            return
+        if not self._persist_all_sessions():
+            return
+
+        sess = self._current_session()
+        queued = self._app.get_queued_sources()
+        is_multi_batch_render = len(queued) >= 2 and (
+            self._continue_pipeline
+            or (
+                self._active_target is not None
+                and self._active_target.is_batch
+                and any(self._active_target.source_entry == u for u in queued)
+            )
+        )
+        if (
+            not is_multi_batch_render
+            and sess is not None
+            and not any(c.get("enabled", True) is not False for c in sess.clips)
+        ):
+            messagebox.showwarning(
+                "No Approved Clips",
+                "Every clip in this workspace is marked Skipped. Approve at least one clip to render.",
+                parent=self,
+            )
+            return
+
+        target = self._active_target
+        cont = self._continue_pipeline
+        self._close_immediately()
+        self._app.start_render_from_review(target, continue_pipeline=cont)
+
+    def _on_cancel(self) -> None:
+        if self._has_any_unsaved_changes():
+            discard = messagebox.askyesno(
+                "Unsaved Changes",
+                "You have unsaved clip or transcript edits.\n\nDiscard changes and close Review Studio?",
+                parent=self,
+            )
+            if not discard:
+                return
+        self._close_immediately()
+
+    def _close_immediately(self) -> None:
+        if self._preview_poll_id is not None:
+            self.after_cancel(self._preview_poll_id)
+            self._preview_poll_id = None
+        if self._thumb_debounce_id is not None:
+            self.after_cancel(self._thumb_debounce_id)
+            self._thumb_debounce_id = None
+        self._stop_playback()
+        if self._replace_dialog is not None and self._replace_dialog.winfo_exists():
+            self._replace_dialog.destroy()
+        self.destroy()
+
+
 class AutoClipperApp(ctk.CTk):
     """Main desktop GUI window for auto-clipper."""
 
@@ -1662,12 +3523,14 @@ class AutoClipperApp(ctk.CTk):
         self._proc: subprocess.Popen[bytes] | None = None
         self._cancelled = False
         self._is_preview_run = False
+        self._is_review_pause_run = False
         self._event_queue: queue.Queue[tuple[str, object]] = queue.Queue()
         self._at_line_overwrite = False
         self._batch_log_tail = ""
         self._queue_placeholder_active = False
         self._preview_window: SplitPreviewWindow | None = None
         self._tiktok_window: TikTokManagerWindow | None = None
+        self._review_window: ClipReviewWindow | None = None
         self._copy_feedback_after_id: str | None = None
         self._action_buttons: list[ctk.CTkButton] = []
 
@@ -1715,6 +3578,7 @@ class AutoClipperApp(ctk.CTk):
         self.auto_post_tiktok_var = tk.BooleanVar(
             value=bool(tiktok_cfg.get("auto_post_after_render", False))
         )
+        self.pause_for_review_var = tk.BooleanVar(value=False)
 
         self._build_ui(model_choices, default_max_clips)
         self._refresh_source_hint()
@@ -2497,13 +4361,13 @@ class AutoClipperApp(ctk.CTk):
         )
         container.grid(row=4, column=0, sticky="nsew", padx=18, pady=(6, 16))
         container.grid_columnconfigure(0, weight=1)
-        container.grid_rowconfigure(3, weight=1)
+        container.grid_rowconfigure(4, weight=1)
 
         # Action buttons bar
         actions = ctk.CTkFrame(container, fg_color="transparent")
-        actions.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 8))
-        for col in range(7):
-            actions.grid_columnconfigure(col, weight=1 if col != 0 else 2)
+        actions.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 4))
+        for col in range(8):
+            actions.grid_columnconfigure(col, weight=2 if col in (0, 4) else 1)
 
         run_all_btn = ctk.CTkButton(
             actions,
@@ -2514,16 +4378,15 @@ class AutoClipperApp(ctk.CTk):
             font=ctk.CTkFont(size=14, weight="bold"),
             command=lambda: self._start_step("all"),
         )
-        run_all_btn.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        run_all_btn.grid(row=0, column=0, sticky="ew", padx=(0, 6))
         self._action_buttons.append(run_all_btn)
 
-        step_specs = [
+        pre_review_steps = [
             ("Download", "download"),
             ("Transcribe", "transcribe"),
             ("Find Clips", "find"),
-            ("Render", "render"),
         ]
-        for idx, (label, step_name) in enumerate(step_specs, start=1):
+        for idx, (label, step_name) in enumerate(pre_review_steps, start=1):
             btn = ctk.CTkButton(
                 actions,
                 text=label,
@@ -2535,8 +4398,34 @@ class AutoClipperApp(ctk.CTk):
                 font=ctk.CTkFont(size=13),
                 command=lambda s=step_name: self._start_step(s),
             )
-            btn.grid(row=0, column=idx, sticky="ew", padx=4)
+            btn.grid(row=0, column=idx, sticky="ew", padx=3)
             self._action_buttons.append(btn)
+
+        review_btn = ctk.CTkButton(
+            actions,
+            text="✎  Review & Edit Clips",
+            height=40,
+            fg_color=BTN_REVIEW,
+            hover_color=BTN_REVIEW_HOVER,
+            font=ctk.CTkFont(size=13, weight="bold"),
+            command=lambda: self._open_clip_review(continue_pipeline=False),
+        )
+        review_btn.grid(row=0, column=4, sticky="ew", padx=5)
+        self._action_buttons.append(review_btn)
+
+        render_btn = ctk.CTkButton(
+            actions,
+            text="Render",
+            height=40,
+            fg_color=BTN_SECONDARY,
+            hover_color=BTN_SECONDARY_HOVER,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            font=ctk.CTkFont(size=13),
+            command=lambda: self._start_step("render"),
+        )
+        render_btn.grid(row=0, column=5, sticky="ew", padx=3)
+        self._action_buttons.append(render_btn)
 
         preview_btn = ctk.CTkButton(
             actions,
@@ -2547,7 +4436,7 @@ class AutoClipperApp(ctk.CTk):
             font=ctk.CTkFont(size=13, weight="bold"),
             command=self._start_preview_split,
         )
-        preview_btn.grid(row=0, column=5, sticky="ew", padx=(8, 4))
+        preview_btn.grid(row=0, column=6, sticky="ew", padx=(6, 4))
         self._action_buttons.append(preview_btn)
 
         self._stop_btn = ctk.CTkButton(
@@ -2560,7 +4449,23 @@ class AutoClipperApp(ctk.CTk):
             state="disabled",
             command=self._stop_process,
         )
-        self._stop_btn.grid(row=0, column=6, sticky="ew", padx=(4, 0))
+        self._stop_btn.grid(row=0, column=7, sticky="ew", padx=(4, 0))
+
+        # Review gate option row right below Run Full Pipeline
+        review_gate_bar = ctk.CTkFrame(container, fg_color="transparent")
+        review_gate_bar.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 6))
+        ctk.CTkCheckBox(
+            review_gate_bar,
+            text="Pause for Review before Render (runs Download → Transcribe → Find, then opens Review Studio)",
+            variable=self.pause_for_review_var,
+            checkbox_width=18,
+            checkbox_height=18,
+            border_color=BORDER_INPUT,
+            fg_color=BTN_REVIEW,
+            hover_color=BTN_REVIEW_HOVER,
+            text_color=TEXT_MUTED,
+            font=ctk.CTkFont(size=12),
+        ).grid(row=0, column=0, sticky="w")
 
         # Indeterminate progress bar
         self._progress_bar = ctk.CTkProgressBar(
@@ -2571,12 +4476,12 @@ class AutoClipperApp(ctk.CTk):
             progress_color=BTN_PRIMARY,
             mode="determinate",
         )
-        self._progress_bar.grid(row=1, column=0, sticky="ew", padx=14, pady=(2, 8))
+        self._progress_bar.grid(row=2, column=0, sticky="ew", padx=14, pady=(2, 8))
         self._progress_bar.set(0.0)
 
         # Log console header
         log_bar = ctk.CTkFrame(container, fg_color="transparent")
-        log_bar.grid(row=2, column=0, sticky="ew", padx=14, pady=(2, 4))
+        log_bar.grid(row=3, column=0, sticky="ew", padx=14, pady=(2, 4))
         log_bar.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
@@ -2638,7 +4543,7 @@ class AutoClipperApp(ctk.CTk):
             font=ctk.CTkFont(family="DejaVu Sans Mono", size=12),
             state="disabled",
         )
-        self._log_box.grid(row=3, column=0, sticky="nsew", padx=14, pady=(0, 14))
+        self._log_box.grid(row=4, column=0, sticky="nsew", padx=14, pady=(0, 14))
 
         self._append_log(
             f"[gui] Auto-Clipper ready  (Python: {sys.executable})\n"
@@ -2705,6 +4610,66 @@ class AutoClipperApp(ctk.CTk):
             self._tiktok_window.focus_force()
         else:
             self._tiktok_window = TikTokManagerWindow(self)
+
+    def _open_clip_review(self, *, continue_pipeline: bool = False) -> None:
+        ws = self._workspace_dir()
+        queued = self.get_queued_sources()
+        targets = review_utils.discover_review_workspaces(ws, queued_urls=queued)
+        if not targets:
+            msg = (
+                "No clips.json found in workspace/ or workspace/batch/.\n\n"
+                "Run 'Find Clips' (or 'Run Full Pipeline' with 'Pause for Review before Render') first."
+            )
+            self._append_log("[gui] Cannot open Review Studio: no clips.json found yet.\n")
+            messagebox.showinfo("No Clips Ready for Review", msg, parent=self)
+            return
+
+        if self._review_window is not None and self._review_window.winfo_exists():
+            self._review_window.reconfigure_mode(targets, continue_pipeline=continue_pipeline)
+            self._review_window.lift()
+            self._review_window.focus_force()
+        else:
+            self._review_window = ClipReviewWindow(
+                self, targets, continue_pipeline=continue_pipeline
+            )
+
+    def start_render_from_review(
+        self,
+        target: review_utils.WorkspaceTarget | None,
+        *,
+        continue_pipeline: bool = False,
+    ) -> None:
+        if self._proc is not None:
+            self._append_log("[gui] A process is already running — stop it first.\n")
+            return
+        queued = self.get_queued_sources()
+        if len(queued) >= 2 and (
+            continue_pipeline
+            or (
+                target is not None
+                and target.is_batch
+                and any(target.source_entry == u for u in queued)
+            )
+        ):
+            cmd = self._build_command(step="render", preview_split=False, force_override=False)
+        elif target is not None and target.is_batch:
+            cmd = self._build_command(
+                step="render",
+                preview_split=False,
+                force_override=False,
+                omit_urls=True,
+                workspace_override=target.workspace,
+                stem_prefix_override=target.stem_prefix,
+            )
+        else:
+            cmd = self._build_command(
+                step="render",
+                preview_split=False,
+                force_override=False,
+                omit_urls=not continue_pipeline,
+            )
+        if cmd is not None:
+            self._launch_subprocess(cmd, is_preview=False)
 
     def start_tiktok_connect(self) -> None:
         if self._proc is not None:
@@ -2781,6 +4746,8 @@ class AutoClipperApp(ctk.CTk):
         self._refresh_tiktok_badge()
         if self._tiktok_window is not None and self._tiktok_window.winfo_exists():
             self._tiktok_window.refresh_state()
+        if self._review_window is not None and self._review_window.winfo_exists():
+            self._review_window._close_immediately()
 
         self._append_log(
             f"[gui] Cleared workspace cache: removed {removed} item(s), freed {_format_bytes(freed_bytes)} "
@@ -2846,6 +4813,11 @@ class AutoClipperApp(ctk.CTk):
         step: str | None = None,
         preview_split: bool = False,
         dry_run_tiktok: bool = False,
+        stop_after_find: bool = False,
+        force_override: bool | None = None,
+        omit_urls: bool = False,
+        workspace_override: Path | None = None,
+        stem_prefix_override: str = "",
     ) -> list[str] | None:
         count_mode = self._current_count_mode()
         clips_field_label = "Max Clips" if count_mode == "auto" else "Fixed Clips"
@@ -2873,7 +4845,7 @@ class AutoClipperApp(ctk.CTk):
                 self._set_status("Error")
                 return None
 
-        want_tiktok = (
+        want_tiktok = not stop_after_find and (
             step == "publish"
             or dry_run_tiktok
             or (step in ("all", "render") and self.auto_post_tiktok_var.get())
@@ -2894,8 +4866,9 @@ class AutoClipperApp(ctk.CTk):
                     self._set_status("Error")
                     return None
 
-        urls = self.get_queued_sources()
-        source_exists = (self._workspace_dir() / "source.mp4").exists()
+        urls = [] if omit_urls else self.get_queued_sources()
+        active_ws = workspace_override if workspace_override is not None else self._workspace_dir()
+        source_exists = (active_ws / "source.mp4").exists()
         needs_source = preview_split or step in ("all", "download")
         if needs_source and not urls and not source_exists:
             self._append_log(
@@ -2916,6 +4889,11 @@ class AutoClipperApp(ctk.CTk):
             for u in urls:
                 cmd.extend(["--url", u])
 
+        if workspace_override is not None:
+            cmd.extend(["--workspace-dir", str(workspace_override)])
+        if stem_prefix_override:
+            cmd.extend(["--stem-prefix", stem_prefix_override])
+
         cmd.extend(["--lang", self.lang_var.get()])
         cmd.extend(["--mode", self.mode_var.get()])
         cmd.extend(["--count-mode", count_mode])
@@ -2930,6 +4908,8 @@ class AutoClipperApp(ctk.CTk):
             cmd.append("--preview-split")
         elif step is not None:
             cmd.extend(["--step", step])
+            if stop_after_find:
+                cmd.append("--stop-after-find")
 
         if want_tiktok:
             if step in ("all", "render") and self.auto_post_tiktok_var.get():
@@ -2941,7 +4921,8 @@ class AutoClipperApp(ctk.CTk):
 
         if only_raw:
             cmd.extend(["--only", only_raw])
-        if self.force_var.get():
+        use_force = self.force_var.get() if force_override is None else force_override
+        if use_force:
             cmd.append("--force")
         cmd.extend(["--config", str(CONFIG_PATH)])
         return cmd
@@ -2949,9 +4930,14 @@ class AutoClipperApp(ctk.CTk):
     def _start_step(self, step: str) -> None:
         if self._proc is not None:
             return
-        cmd = self._build_command(step=step, preview_split=False)
+        pause_for_review = step == "all" and self.pause_for_review_var.get()
+        cmd = self._build_command(
+            step=step, preview_split=False, stop_after_find=pause_for_review
+        )
         if cmd is not None:
-            self._launch_subprocess(cmd, is_preview=False)
+            self._launch_subprocess(
+                cmd, is_preview=False, is_review_pause=pause_for_review
+            )
 
     def _start_preview_split(self) -> None:
         if self._proc is not None:
@@ -2960,9 +4946,16 @@ class AutoClipperApp(ctk.CTk):
         if cmd is not None:
             self._launch_subprocess(cmd, is_preview=True)
 
-    def _launch_subprocess(self, cmd: list[str], *, is_preview: bool) -> None:
+    def _launch_subprocess(
+        self,
+        cmd: list[str],
+        *,
+        is_preview: bool,
+        is_review_pause: bool = False,
+    ) -> None:
         self._cancelled = False
         self._is_preview_run = is_preview
+        self._is_review_pause_run = is_review_pause
         self._at_line_overwrite = False
         self._batch_log_tail = ""
 
@@ -3117,8 +5110,10 @@ class AutoClipperApp(ctk.CTk):
 
     def _on_process_finished(self, returncode: int) -> None:
         was_preview = self._is_preview_run
+        was_review_pause = self._is_review_pause_run
         was_cancelled = self._cancelled
         self._is_preview_run = False
+        self._is_review_pause_run = False
         self._cancelled = False
 
         self._set_running_ui(False)
@@ -3139,6 +5134,11 @@ class AutoClipperApp(ctk.CTk):
             self._append_log("[gui] Completed successfully (exit code 0).\n")
             if was_preview:
                 self._show_split_preview()
+            elif was_review_pause:
+                self._append_log(
+                    "[gui] Paused after 'find' step — opening Clip Review & Transcript Correction Studio...\n"
+                )
+                self._open_clip_review(continue_pipeline=True)
         else:
             self._progress_bar.set(0.0)
             self._set_status("Error")
@@ -3159,6 +5159,8 @@ class AutoClipperApp(ctk.CTk):
             self._preview_window = SplitPreviewWindow(self, preview_png, source_png)
 
     def _on_close(self) -> None:
+        if self._review_window is not None and self._review_window.winfo_exists():
+            self._review_window._close_immediately()
         if self._proc is not None:
             self._stop_process()
         self.destroy()
