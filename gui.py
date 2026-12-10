@@ -15,7 +15,7 @@ import threading
 import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog
+from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 from PIL import Image
@@ -58,6 +58,7 @@ TIKTOK_MODE_OPTIONS = list(tiktok.POST_MODES)
 TIKTOK_PRIVACY_OPTIONS = list(tiktok.PRIVACY_LEVELS)
 
 TOKEN_SPLIT_RE = re.compile(r"(\r\n|\n|\r)")
+PROTECTED_WORKSPACE_FILES = frozenset({tiktok.AUTH_FILENAME, tiktok.QUEUE_FILENAME})
 
 # Color palette (obsidian dark theme)
 BG_ROOT = "#0f1117"
@@ -101,6 +102,113 @@ def _parse_only_check(text: str) -> None:
         hi = int(hi_str or lo_str)
         if lo < 1 or hi < lo:
             raise ValueError(f"Invalid clip range: {part!r}")
+
+
+def _format_bytes(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    if num_bytes < 1024 * 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} MB"
+    return f"{num_bytes / (1024 * 1024 * 1024):.2f} GB"
+
+
+def _protected_workspace_paths(workspace: Path) -> set[Path]:
+    return {
+        tiktok.auth_path(workspace).resolve(),
+        tiktok.queue_path(workspace).resolve(),
+    }
+
+
+def _is_protected_workspace_entry(path: Path, protected_paths: set[Path]) -> bool:
+    if path.name in PROTECTED_WORKSPACE_FILES:
+        return True
+    try:
+        if path.resolve() in protected_paths:
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _path_size_bytes(path: Path, protected_paths: set[Path]) -> int:
+    if _is_protected_workspace_entry(path, protected_paths) or path.is_symlink():
+        return 0
+    if path.is_file():
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+    if path.is_dir():
+        total = 0
+        try:
+            for child in path.iterdir():
+                total += _path_size_bytes(child, protected_paths)
+        except OSError:
+            pass
+        return total
+    return 0
+
+
+def _scan_workspace_cache(workspace: Path) -> tuple[list[Path], int]:
+    """Return removable cache entries in workspace/ and their total size in bytes, excluding TikTok state."""
+    if not workspace.exists():
+        return [], 0
+    protected = _protected_workspace_paths(workspace)
+    entries: list[Path] = []
+    total_bytes = 0
+    for entry in sorted(workspace.iterdir(), key=lambda p: p.name):
+        if _is_protected_workspace_entry(entry, protected):
+            continue
+        entries.append(entry)
+        total_bytes += _path_size_bytes(entry, protected)
+    return entries, total_bytes
+
+
+def _remove_cache_entry(path: Path, protected_paths: set[Path]) -> bool:
+    """Remove a single cache file, symlink, or directory while skipping protected TikTok files."""
+    if _is_protected_workspace_entry(path, protected_paths):
+        return False
+    if path.is_symlink() or path.is_file():
+        path.unlink(missing_ok=True)
+        return True
+    if path.is_dir():
+        removed_any = False
+        kept_any = False
+        for child in list(path.iterdir()):
+            if _is_protected_workspace_entry(child, protected_paths):
+                kept_any = True
+                continue
+            if _remove_cache_entry(child, protected_paths):
+                removed_any = True
+            else:
+                kept_any = True
+        if not kept_any:
+            path.rmdir()
+            return True
+        return removed_any
+    return False
+
+
+def _clear_workspace_cache(workspace: Path) -> tuple[int, int, list[str]]:
+    """Clear pipeline cache artifacts in workspace/ while preserving TikTok auth and queue files."""
+    entries, _ = _scan_workspace_cache(workspace)
+    if not entries:
+        return 0, 0, []
+    protected = _protected_workspace_paths(workspace)
+    removed = 0
+    freed_bytes = 0
+    errors: list[str] = []
+    for entry in entries:
+        entry_bytes = _path_size_bytes(entry, protected)
+        try:
+            if _remove_cache_entry(entry, protected):
+                removed += 1
+                freed_bytes += entry_bytes
+        except OSError as exc:
+            errors.append(f"{entry.name}: {exc}")
+    return removed, freed_bytes, errors
 
 
 class SplitPreviewWindow(ctk.CTkToplevel):
@@ -882,6 +990,7 @@ class AutoClipperApp(ctk.CTk):
         self._at_line_overwrite = False
         self._preview_window: SplitPreviewWindow | None = None
         self._tiktok_window: TikTokManagerWindow | None = None
+        self._copy_feedback_after_id: str | None = None
         self._action_buttons: list[ctk.CTkButton] = []
 
         # Read current config.json values without altering config.json
@@ -1025,6 +1134,21 @@ class AutoClipperApp(ctk.CTk):
         )
         self._status_badge.grid(row=0, column=0, padx=(0, 10))
 
+        self._clear_cache_btn = ctk.CTkButton(
+            right_wrap,
+            text="Clear Cache",
+            width=118,
+            height=34,
+            fg_color=BTN_SECONDARY,
+            hover_color=BTN_SECONDARY_HOVER,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            font=ctk.CTkFont(size=13, weight="bold"),
+            command=self._clear_cache,
+        )
+        self._clear_cache_btn.grid(row=0, column=1, padx=(0, 8))
+        self._action_buttons.append(self._clear_cache_btn)
+
         ctk.CTkButton(
             right_wrap,
             text="Open Output Folder",
@@ -1036,7 +1160,7 @@ class AutoClipperApp(ctk.CTk):
             border_color=BORDER_INPUT,
             font=ctk.CTkFont(size=13, weight="bold"),
             command=self._open_output_folder,
-        ).grid(row=0, column=1)
+        ).grid(row=0, column=2)
 
     def _build_input_card(self) -> None:
         card = ctk.CTkFrame(
@@ -1486,6 +1610,20 @@ class AutoClipperApp(ctk.CTk):
             font=ctk.CTkFont(size=12),
         ).grid(row=0, column=1, padx=(0, 12))
 
+        self._copy_log_btn = ctk.CTkButton(
+            log_bar,
+            text="Copy Log",
+            width=96,
+            height=28,
+            fg_color=BTN_SECONDARY,
+            hover_color=BTN_SECONDARY_HOVER,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            font=ctk.CTkFont(size=12),
+            command=self._copy_log,
+        )
+        self._copy_log_btn.grid(row=0, column=2, padx=(0, 8))
+
         ctk.CTkButton(
             log_bar,
             text="Clear Log",
@@ -1497,7 +1635,7 @@ class AutoClipperApp(ctk.CTk):
             border_color=BORDER_INPUT,
             font=ctk.CTkFont(size=12),
             command=self._clear_log,
-        ).grid(row=0, column=2)
+        ).grid(row=0, column=3)
 
         # Scrollable console textbox
         self._log_box = ctk.CTkTextbox(
@@ -1593,6 +1731,65 @@ class AutoClipperApp(ctk.CTk):
             )
         except Exception as exc:
             self._append_log(f"[gui] could not open output folder: {exc}\n")
+
+    def _clear_cache(self) -> None:
+        if self._proc is not None:
+            self._append_log("[gui] Cannot clear cache while a process is running — stop it first.\n")
+            return
+        ws = self._workspace_dir()
+        entries, total_bytes = _scan_workspace_cache(ws)
+        if not entries:
+            self._append_log("[gui] Workspace cache is already empty.\n")
+            self._refresh_source_hint()
+            return
+
+        size_str = _format_bytes(total_bytes)
+        confirmed = messagebox.askyesno(
+            "Clear Cache",
+            (
+                f"Delete cached pipeline files in workspace/ ({len(entries)} item(s), {size_str})?\n\n"
+                "This removes cached source video, audio, transcript, clips, subtitles, and previews.\n"
+                "Output clips and TikTok account/queue files are preserved."
+            ),
+            parent=self,
+        )
+        if not confirmed:
+            return
+
+        removed, freed_bytes, errors = _clear_workspace_cache(ws)
+        self._refresh_source_hint()
+        self._refresh_tiktok_badge()
+        if self._tiktok_window is not None and self._tiktok_window.winfo_exists():
+            self._tiktok_window.refresh_state()
+
+        self._append_log(
+            f"[gui] Cleared workspace cache: removed {removed} item(s), freed {_format_bytes(freed_bytes)} "
+            "(TikTok auth/queue preserved).\n"
+        )
+        for err in errors:
+            self._append_log(f"[gui] warning: could not remove cache item {err}\n")
+
+    def _copy_log(self) -> None:
+        content = self._log_box.get("1.0", "end-1c")
+        if self._copy_feedback_after_id is not None:
+            self.after_cancel(self._copy_feedback_after_id)
+            self._copy_feedback_after_id = None
+
+        if not content:
+            self._copy_log_btn.configure(text="Empty")
+            self._copy_feedback_after_id = self.after(1500, self._reset_copy_log_button)
+            return
+
+        self.clipboard_clear()
+        self.clipboard_append(content)
+        self.update_idletasks()
+        self._copy_log_btn.configure(text="Copied ✓")
+        self._copy_feedback_after_id = self.after(1800, self._reset_copy_log_button)
+
+    def _reset_copy_log_button(self) -> None:
+        self._copy_feedback_after_id = None
+        if self.winfo_exists():
+            self._copy_log_btn.configure(text="Copy Log")
 
     def _clear_log(self) -> None:
         self._at_line_overwrite = False
