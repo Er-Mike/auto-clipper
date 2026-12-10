@@ -28,8 +28,27 @@ import requests
 from transcriber import hms
 
 MODES = ("auto", "hybrid", "ollama", "manual")
+COUNT_MODES = ("auto", "fixed")
+DEFAULT_AUTO_MIN_SCORE = 6.0
 CLIPS_META = ".clips_meta.json"
 LINE_RE = re.compile(r"^\[(\d+:\d{2}:\d{2}) - (\d+:\d{2}:\d{2})\]\s*(.*)$")
+
+
+def resolve_count_settings(
+    cfg: dict, count_mode: str | None = None, min_score: float | None = None
+) -> tuple[str, float]:
+    """Resolve effective (count_mode, min_score) from CLI overrides and config.json."""
+    ccfg = cfg.get("clips", {})
+    resolved_mode = str(
+        count_mode if count_mode is not None else ccfg.get("count_mode", "auto")
+    ).strip().lower()
+    if resolved_mode not in COUNT_MODES:
+        raise ValueError(f"unknown count_mode '{resolved_mode}' (use {', '.join(COUNT_MODES)})")
+    raw_min = min_score if min_score is not None else ccfg.get("auto_min_score", DEFAULT_AUTO_MIN_SCORE)
+    resolved_min = round(float(raw_min), 3)
+    if not 1.0 <= resolved_min <= 10.0:
+        raise ValueError(f"min_score must be between 1.0 and 10.0, got {resolved_min}")
+    return resolved_mode, resolved_min
 
 
 # ----------------------------------------------------------------------------- time helpers
@@ -116,20 +135,40 @@ def make_chunks(segs, chunk_minutes: float, overlap_seconds: float):
     return chunks
 
 
-def per_chunk_range(chunk, cfg: dict, total_chunks: int = 1, max_clips: int | None = None) -> tuple[int, int]:
-    """How many clips to ask the LLM for in this chunk (clips.per_chunk_min..max, scaled for chunk/target size)."""
+def per_chunk_range(
+    chunk,
+    cfg: dict,
+    total_chunks: int = 1,
+    max_clips: int | None = None,
+    count_mode: str = "auto",
+    min_score: float | None = None,
+) -> tuple[int, int]:
+    """How many clips to ask the LLM for in this chunk (0..hi in auto count_mode, target range in fixed)."""
+    _ = min_score
     ccfg = cfg["clips"]
     dur = max(0.0, chunk[-1][1] - chunk[0][0])
-    full = float(cfg["ollama"].get("chunk_minutes", 15)) * 60
+    full = float(cfg.get("ollama", {}).get("chunk_minutes", 15)) * 60
     scale = min(1.0, dur / full) if full > 0 else 1.0
-    lo = max(1, round(int(ccfg.get("per_chunk_min", 3)) * scale))
-    hi = max(lo, round(int(ccfg.get("per_chunk_max", 6)) * scale))
+    fit_cap = max(1, int(dur // max(float(ccfg.get("min_seconds", 25)), 10.0)))
+    base_hi = max(1, round(int(ccfg.get("per_chunk_max", 6)) * scale))
+
+    if count_mode == "auto":
+        hi = base_hi
+        if max_clips is not None and total_chunks >= 1:
+            needed = math.ceil(max_clips / total_chunks)
+            if needed > hi:
+                hi = min(fit_cap, needed + (1 if total_chunks > 1 else 0))
+            hi = max(1, min(hi, max_clips, fit_cap))
+        else:
+            hi = max(1, min(hi, fit_cap))
+        return 0, hi
+
+    lo = max(1, min(fit_cap, round(int(ccfg.get("per_chunk_min", 3)) * scale)))
+    hi = max(lo, min(fit_cap, base_hi))
     if max_clips is not None and total_chunks >= 1:
         needed = math.ceil(max_clips / total_chunks)
-        if needed > hi:
-            fit_cap = max(1, int(dur // max(float(ccfg.get("min_seconds", 25)), 10.0)))
-            hi = max(lo, min(fit_cap, needed + 1))
-            lo = min(hi, max(lo, math.ceil(needed * 0.7)))
+        lo = min(fit_cap, max(1, needed))
+        hi = min(fit_cap, max(lo, needed + (2 if total_chunks > 1 or max_clips < fit_cap else 0)))
     return lo, hi
 
 
@@ -249,12 +288,14 @@ def _lang_name(lang: str | None) -> str:
 
 def build_prompt(chunk, index: int, total: int, ccfg: dict, as_object: bool = False,
                  tagger=None, per_chunk: tuple[int, int] = (3, 6), lang: str = "en",
-                 used_titles: list[str] | None = None, used_tags: list[str] | None = None) -> str:
+                 used_titles: list[str] | None = None, used_tags: list[str] | None = None,
+                 count_mode: str = "auto", min_score: float | None = None) -> str:
     lo, hi = int(ccfg["min_seconds"]), int(ccfg["max_seconds"])
     aim_lo, aim_hi = max(lo, 30), min(hi, 60)
     if aim_lo > aim_hi:
         aim_lo, aim_hi = lo, hi
     n_lo, n_hi = per_chunk
+    eff_min = float(min_score if min_score is not None else ccfg.get("auto_min_score", DEFAULT_AUTO_MIN_SCORE))
     target_lang = _lang_name(lang)
     lines = []
     for s, e, t in chunk:
@@ -267,9 +308,25 @@ def build_prompt(chunk, index: int, total: int, ccfg: dict, as_object: bool = Fa
               '"description": "Clip-specific 1-2 sentence context + unique comment question", '
               '"hashtags": ["#specifictopic", "#clipdetail", "#niche", "#fyp"], "score": 8}')
     if as_object:
-        output = f'Return ONLY a JSON object, no commentary: {{"clips": [{schema}, ...]}}'
+        empty_ex = ' (or {"clips": []} if 0 moments qualify)' if count_mode == "auto" else ""
+        output = f'Return ONLY a JSON object, no commentary{empty_ex}: {{"clips": [{schema}, ...]}}'
     else:
-        output = f"Return ONLY a JSON array, no commentary and no markdown fences: [{schema}, ...]"
+        empty_ex = " (or [] if 0 moments qualify)" if count_mode == "auto" else ""
+        output = f"Return ONLY a JSON array, no commentary and no markdown fences{empty_ex}: [{schema}, ...]"
+    if count_mode == "auto":
+        task_instruction = (
+            f"Select 0 to {n_hi} genuinely strong moments from this chunk that would perform best as standalone "
+            f"vertical clips (returning 0 clips is completely fine if this chunk has nothing standout — NEVER pad "
+            f"with weak filler just to reach a number). Only pick moments that genuinely deserve a viral quality "
+            f"score of {eff_min:g}/10 or higher."
+        )
+    else:
+        range_txt = f"{n_lo}" if n_lo == n_hi else f"{n_lo} to {n_hi}"
+        task_instruction = (
+            f"Select {range_txt} non-overlapping moments from this chunk ranked by viral potential so the full "
+            f"video reaches its exact target clip count (aim for at least {n_lo}; return fewer only if this chunk "
+            f"is physically too short to fit {n_lo} non-overlapping clips of {lo}+ seconds)."
+        )
     tag_help = ""
     if tagger:
         tag_help = (
@@ -293,7 +350,7 @@ def build_prompt(chunk, index: int, total: int, ccfg: dict, as_object: bool = Fa
 Below is chunk {index} of {total} of a transcript ({hms(chunk[0][0])} to {hms(chunk[-1][1])}). Every line looks like "[HH:MM:SS - HH:MM:SS] spoken text".
 {tag_help}{diversity_note}
 TASK
-Select {n_lo} to {n_hi} moments from this chunk that would perform best as standalone vertical clips. Aim for the upper half of that range and only go lower when the chunk really does not contain that many watchable moments. Never pick filler just to reach the number.
+{task_instruction}
 
 WHAT GOES VIRAL (highest priority first)
 1. Rage, crashout and meltdown moments, sudden emotional explosions.
@@ -462,13 +519,24 @@ def _unique_titles(clips: list[dict]) -> None:
             c["title"] = f"{base}_{seen[base]}"
 
 
-def _finalize(clips: list[dict], ratio: float, max_clips: int | None = None) -> list[dict]:
+def _finalize(
+    clips: list[dict],
+    ratio: float,
+    max_clips: int | None = None,
+    count_mode: str = "auto",
+    min_score: float | None = None,
+) -> list[dict]:
     kept = dedupe(clips, ratio)
+    if count_mode == "auto" and min_score is not None and any(c.get("score") is not None for c in kept):
+        kept = [c for c in kept if c.get("score") is None or float(c["score"]) >= min_score]
     if max_clips and len(kept) > max_clips:
         if any(c.get("score") is not None for c in kept):
             best = sorted(kept, key=lambda c: (-(c.get("score") or 0.0), c["start"]))[:max_clips]
             kept = sorted(best, key=lambda c: c["start"])
             print(f"[find] keeping the best {max_clips} clip(s) by score")
+        elif count_mode == "fixed" or min_score is not None:
+            kept = kept[:max_clips]
+            print(f"[find] keeping the first {max_clips} clip(s) (no scores present)")
         else:
             print(f"[find] {len(kept)} clips but none has a score to rank by: keeping all of them")
     final = []
@@ -520,10 +588,25 @@ def _read_clips_meta(workspace: Path) -> dict | None:
         return None
 
 
-def _write_clips_meta(workspace: Path, clips_path: Path, transcript: Path, mode: str,
-                      max_clips: int, ccfg: dict, count: int) -> None:
+def _write_clips_meta(
+    workspace: Path,
+    clips_path: Path,
+    transcript: Path,
+    mode: str,
+    max_clips: int,
+    ccfg: dict,
+    count: int,
+    count_mode: str = "auto",
+    min_score: float | None = None,
+) -> None:
+    eff_min = round(
+        float(min_score if min_score is not None else ccfg.get("auto_min_score", DEFAULT_AUTO_MIN_SCORE)),
+        3,
+    )
     meta = {
         "mode": mode,
+        "count_mode": count_mode,
+        "min_score": eff_min,
         "max_clips": int(max_clips),
         "clips_count": int(count),
         "min_seconds": float(ccfg["min_seconds"]),
@@ -541,10 +624,26 @@ def clear_clips_meta(workspace: Path) -> None:
     (workspace / CLIPS_META).unlink(missing_ok=True)
 
 
-def clips_need_refresh(workspace: Path, cfg: dict, mode: str, max_clips: int) -> bool:
-    """True when an auto/LLM-generated clips.json exists on disk but was built for a different max_clips."""
+def _clear_stale_clips_on_empty(workspace: Path, clips_path: Path) -> None:
+    """Remove any stale clips.json (moving it to clips.previous.json) when count_mode='auto' yields 0 clips."""
+    clear_clips_meta(workspace)
+    if clips_path.exists():
+        clips_path.replace(clips_path.with_name("clips.previous.json"))
+        print("[find] moved previous clips.json to clips.previous.json")
+
+
+def clips_need_refresh(
+    workspace: Path,
+    cfg: dict,
+    mode: str,
+    max_clips: int,
+    count_mode: str = "auto",
+    min_score: float | None = None,
+) -> bool:
+    """True when an auto/LLM-generated clips.json exists on disk but was built for different selection parameters."""
     if mode == "manual":
         return False
+    count_mode, eff_min = resolve_count_settings(cfg, count_mode, min_score)
     clips_path = workspace / "clips.json"
     transcript = workspace / "transcript.txt"
     if not (clips_path.exists() and transcript.exists()):
@@ -553,13 +652,28 @@ def clips_need_refresh(workspace: Path, cfg: dict, mode: str, max_clips: int) ->
     if meta is not None:
         if meta.get("clips_mtime_ns") != clips_path.stat().st_mtime_ns:
             return False  # hand-edited after generation; never overwrite silently
-        return meta.get("max_clips") != max_clips or meta.get("mode") != mode
+        if (
+            meta.get("max_clips") != max_clips
+            or meta.get("mode") != mode
+            or meta.get("count_mode") != count_mode
+        ):
+            return True
+        meta_min = meta.get("min_score")
+        if (count_mode == "auto" or min_score is not None) and (
+            meta_min is None or abs(float(meta_min) - eff_min) > 1e-6
+        ):
+            return True
+        return False
     try:
         items = _parse_model_output(clips_path.read_text(encoding="utf-8"))
     except OSError:
         return False
     if not items or not any(it.get("score") is not None for it in items):
         return False  # custom/manual clips without scores; preserve as-is
+    if count_mode == "auto":
+        return len(items) > max_clips or any(
+            it.get("score") is not None and float(it["score"]) < eff_min for it in items
+        )
     return len(items) != max_clips
 
 
@@ -2004,6 +2118,7 @@ class _Engine:
 
     def __init__(self, words: list[dict], profile: AudioProfile | None, cfg: dict, lang: str = "en"):
         ccfg, acfg = cfg["clips"], cfg.get("auto", {})
+        self.ccfg = ccfg
         self.tcfg = cfg.get("tiktok", {})
         self.lang = lang
         self.profile = profile
@@ -2020,7 +2135,7 @@ class _Engine:
         self.lead = float(acfg.get("lead_in_seconds", 0.2))
         self.max_gap = float(acfg.get("max_gap_seconds", 4.0))
         self.min_gap = float(acfg.get("min_gap_seconds", 2.0))
-        self.min_clips = int(acfg.get("min_clips", 3))
+        self.min_clips = int(acfg.get("min_clips", 0))
         self.min_score = float(acfg.get("min_score", 3.0))
         self.floor = float(acfg.get("score_floor", 0.20))
         self.ceiling = max(float(acfg.get("score_ceiling", 0.72)), self.floor + 0.05)
@@ -2053,11 +2168,12 @@ class _Engine:
         for i, s in enumerate(self.sents):
             hits, _, q, ex, prof = text_signals(s.text, self.hook_rules)
             self.emo[i] = min(1.0, 0.25 * min(ex, 2) + 0.15 * min(q, 2) + 0.40 * min(hits, 1.5) + 0.30 * min(prof, 2))
-            j, texts = i, [s.text]                       # opening = the first ~3.5 s (up to 3 sentences)
-            while j + 1 < n and len(texts) < 3 and self.sents[j].end < s.start + 3.5:
+            j, texts = i, [s.text]                       # opening = words spoken in the first ~3.5 s (up to 3 sentences)
+            while j + 1 < n and len(texts) < 3 and self.sents[j + 1].start < s.start + 3.5:
                 j += 1
                 texts.append(self.sents[j].text)
-            ohits, omatched, oq, oex, oprof = text_signals(" ".join(texts), self.hook_rules)
+            open_snippet = " ".join(" ".join(texts).split()[:14])
+            ohits, omatched, oq, oex, oprof = text_signals(open_snippet, self.hook_rules)
             nw = s.last - s.first + 1
             score = 0.5 * min(1.0, ohits) + 0.22 * min(1, oq) + 0.18 * min(1, oex) + 0.25 * min(1, oprof)
             if 3 <= nw <= 9:
@@ -2101,11 +2217,11 @@ class _Engine:
         return round(1.0 + 9.0 * _clip01((raw - self.floor) / (self.ceiling - self.floor)), 1)
 
     # -- scoring
-    def evaluate(self, a: int, b: int, t0: float, t1: float) -> _Cand | None:
+    def evaluate(self, a: int, b: int, t0: float, t1: float, allow_issues: bool = False) -> _Cand | None:
         dur = t1 - t0
-        if self.bad_cum[b + 1] - self.bad_cum[a + 1] > 0:    # a long silence inside the window
-            return None
-        if self.filler[a] or self.filler[b]:                  # sponsor / intro / outro at an edge
+        has_bad_gap = (self.bad_cum[b + 1] - self.bad_cum[a + 1]) > 0
+        has_edge_filler = bool(self.filler[a] or self.filler[b])
+        if not allow_issues and (has_bad_gap or has_edge_filler):
             return None
         nfill = int(self.fill_cum[b + 1] - self.fill_cum[a])
 
@@ -2137,11 +2253,17 @@ class _Engine:
         density = min(1.0, float(emo.sum()) / (dur / 12.0))
         hook = 0.55 * float(self.open[a]) + 0.45 * (0.6 * top_emo + 0.4 * density)
 
-        # dead air, thin speech, filler in the middle
+        # dead air, thin speech, weak filler opener, sponsor/CTA filler in the middle
         dead = float(self.gap_cum[b + 1] - self.gap_cum[a + 1])
         speech = float(self.speech_cum[b + 1] - self.speech_cum[a]) / dur
-        penalty = min(0.5, 2.0 * dead / dur) + (0.2 if speech < 0.5 else 0.0) + min(0.5, 0.25 * nfill)
-        penalty = min(penalty, 0.8)
+        open_pen = 0.08 if OPEN_FILLER_RE.match(self.sents[a].text.lower()) else 0.0
+        penalty = (
+            min(0.5, 2.0 * dead / dur)
+            + (0.22 if speech < 0.55 else 0.0)
+            + min(0.65, 0.35 * nfill)
+            + open_pen
+        )
+        penalty = min(penalty, 0.85)
 
         # the clip should end shortly after the peak (punchline + reaction), not drag on
         after = t1 - peak_t
@@ -2153,13 +2275,21 @@ class _Engine:
             raw *= 0.85                                       # starts mid-sentence (relaxed mode only)
         if not self.sents[b].terminal:
             raw *= 0.85                                       # ends mid-sentence (relaxed mode only)
+        if has_bad_gap or has_edge_filler:
+            raw *= 0.55                                       # emergency fallback penalty in fixed count_mode
         return _Cand(min(1.0, raw), audio, pacing, hook, penalty, peak_t, peak_db, peak_jump, speed, burst)
 
-    def generate(self, strict: bool) -> list[tuple]:
+    def generate(
+        self,
+        strict: bool,
+        max_dur: float | None = None,
+        allow_issues: bool = False,
+    ) -> list[tuple]:
         """All candidate windows as (raw, t0, t1, a, b). Strict = start after a sentence end, end on one."""
+        hi_dur = (self.max_s if max_dur is None else min(self.max_s, max_dur)) - 0.05
         out = []
         for a in range(self.n):
-            if self.filler[a] or (strict and a > 0 and not self.sents[a - 1].terminal):
+            if (not allow_issues and self.filler[a]) or (strict and a > 0 and not self.sents[a - 1].terminal):
                 continue
             t0 = self.t_start(a)
             for b in range(a, self.n):
@@ -2167,28 +2297,88 @@ class _Engine:
                     continue
                 t1 = self.t_end(b)
                 dur = t1 - t0
-                if dur > self.max_s - 0.05:
+                if dur > hi_dur:
                     break
                 if dur < self.min_s + 0.05:
                     continue
-                cand = self.evaluate(a, b, t0, t1)
+                cand = self.evaluate(a, b, t0, t1, allow_issues=allow_issues)
                 if cand:
                     out.append((cand.raw, t0, t1, a, b))
         return out
 
-    def select(self, cands: list[tuple], max_clips: int) -> list[tuple]:
-        """Best-first, never overlapping (and at least min_gap apart); weak ones only until min_clips is reached."""
-        cands.sort(key=lambda c: -c[0])
+    @staticmethod
+    def _overlaps(c: tuple, chosen: list[tuple], gap: float) -> bool:
+        return any(c[1] < k[2] + gap and k[1] < c[2] + gap for k in chosen)
+
+    def select(
+        self,
+        cands: list[tuple],
+        max_clips: int,
+        *,
+        count_mode: str = "auto",
+        min_score: float | None = None,
+    ) -> list[tuple]:
+        """Best-first non-overlapping selection respecting count_mode ('auto' quality cutoff vs 'fixed' top-N)."""
+        eff_min = float(min_score if min_score is not None else self.min_score)
+        ordered = sorted(cands, key=lambda c: (-c[0], c[1]))
         chosen: list[tuple] = []
-        for c in cands:
+        for c in ordered:
             if len(chosen) >= max_clips:
                 break
-            if len(chosen) >= self.min_clips and self.to10(c[0]) < self.min_score:
+            if count_mode == "auto" and self.to10(c[0]) < eff_min:
                 break
-            if any(c[1] < k[2] + self.min_gap and k[1] < c[2] + self.min_gap for k in chosen):
+            if self._overlaps(c, chosen, self.min_gap):
                 continue
             chosen.append(c)
         return sorted(chosen, key=lambda c: c[1])
+
+    def _max_pack_fixed(self, max_clips: int) -> list[tuple]:
+        """Earliest-finish-time interval schedule + per-slot score upgrade when greedy selection fits < max_clips."""
+        video_span = max(0.0, self.t_end(self.n - 1) - self.t_start(0))
+        compact_hi = max(self.min_s + 5.0, min(self.max_s, video_span / max(1, max_clips)))
+        compact_pool = self.generate(strict=False, max_dur=compact_hi, allow_issues=True)
+        full_pool = self.generate(strict=False, allow_issues=True)
+        if not full_pool:
+            return []
+
+        gap = 0.08
+        # 1. Try score-first greedy on compact windows first
+        greedy_compact: list[tuple] = []
+        for c in sorted(compact_pool or full_pool, key=lambda c: (-c[0], c[1])):
+            if len(greedy_compact) >= max_clips:
+                break
+            if not self._overlaps(c, greedy_compact, gap):
+                greedy_compact.append(c)
+        if len(greedy_compact) >= max_clips:
+            return sorted(greedy_compact, key=lambda c: c[1])
+
+        # 2. Optimal earliest-end interval schedule guarantees the maximum physically fitting non-overlapping count
+        schedule: list[tuple] = []
+        last_end = -1e9
+        for c in sorted(full_pool, key=lambda c: (c[2], -c[0], c[1])):
+            if c[1] >= last_end + gap:
+                schedule.append(c)
+                last_end = c[2]
+                if len(schedule) >= max_clips:
+                    break
+
+        best_set = schedule if len(schedule) > len(greedy_compact) else sorted(greedy_compact, key=lambda c: c[1])
+        if not best_set:
+            return []
+
+        # 3. Upgrade each slot to the highest-scoring candidate window that fits cleanly between its neighbors
+        by_score = sorted(full_pool, key=lambda c: (-c[0], c[1]))
+        upgraded = list(best_set)
+        for idx in range(len(upgraded)):
+            lo_bound = upgraded[idx - 1][2] + gap if idx > 0 else -1e9
+            hi_bound = upgraded[idx + 1][1] - gap if idx + 1 < len(upgraded) else float("inf")
+            for cand in by_score:
+                if cand[0] <= upgraded[idx][0]:
+                    break
+                if cand[1] >= lo_bound and cand[2] <= hi_bound:
+                    upgraded[idx] = cand
+                    break
+        return sorted(upgraded, key=lambda c: c[1])
 
     # -- finishing touches
     def extend_reaction(self, b: int, t1: float, t0: float, next_start: float | None) -> float:
@@ -2266,10 +2456,13 @@ class _Engine:
     def build(self, c: tuple, next_start: float | None,
               used_slug_prefixes: set[str] | None = None) -> tuple[dict, str]:
         raw, t0, t1, a, b = c
-        cand = self.evaluate(a, b, t0, t1)
+        cand = self.evaluate(a, b, t0, t1, allow_issues=True)
         end = self.extend_reaction(b, t1, t0, next_start)
         if abs(end - round(end)) < 0.02:
-            end += 0.03                      # keep it a sub-second (exact) stamp: whole seconds would get the pad
+            if next_start is not None and end + 0.03 >= next_start - 0.02:
+                end = max(t0 + self.min_s + 0.01, end - 0.03)
+            else:
+                end += 0.03                  # keep it a sub-second (exact) stamp: whole seconds would get the pad
         line = self.strongest(a, b, used_slug_prefixes=used_slug_prefixes)
         text = _polish_social_text(self.sents[line].text, censor=False, strip_lead_expletive=True) or self.sents[line].text
         if len(text.split()) < 3 and line < b:
@@ -2286,23 +2479,113 @@ class _Engine:
                 "_window_text": window_text}
         return clip, self.explain(cand, a, b)
 
-    def run(self, max_clips: int) -> tuple[list[dict], list[str]]:
+    def run(
+        self,
+        max_clips: int,
+        count_mode: str = "auto",
+        min_score: float | None = None,
+    ) -> tuple[list[dict], list[str]]:
         if self.n == 0:
             return [], []
+        count_mode, eff_min = resolve_count_settings({"clips": self.ccfg}, count_mode, min_score)
         print(f"[find] auto: {self.n} sentences, median speech rate {self.med_wps * 60:.0f} words/min")
-        chosen = self.select(self.generate(strict=True), max_clips)
-        if len(chosen) < min(self.min_clips, max_clips):
-            print("[find] few clean candidates with strict sentence boundaries: also allowing pause-based boundaries")
-            chosen = self.select(self.generate(strict=False), max_clips)
-        elif len(chosen) < max_clips:
-            relaxed = sorted(self.generate(strict=False), key=lambda c: -c[0])
-            for c in relaxed:
-                if len(chosen) >= max_clips or self.to10(c[0]) < self.min_score:
+
+        strict_cands = sorted(self.generate(strict=True), key=lambda c: (-c[0], c[1]))
+        relaxed_cands = sorted(self.generate(strict=False), key=lambda c: (-c[0], c[1]))
+
+        if count_mode == "auto":
+            chosen: list[tuple] = []
+            for pool in (strict_cands, relaxed_cands):
+                for c in pool:
+                    if len(chosen) >= max_clips or self.to10(c[0]) < eff_min:
+                        break
+                    if not self._overlaps(c, chosen, self.min_gap):
+                        chosen.append(c)
+                if len(chosen) >= max_clips:
                     break
-                if any(c[1] < k[2] + self.min_gap and k[1] < c[2] + self.min_gap for k in chosen):
-                    continue
-                chosen.append(c)
+
+            skip_cap = max(1, max_clips - len(chosen))
+            skipped_below: list[tuple] = []
+            for pool in (strict_cands, relaxed_cands):
+                for c in pool:
+                    if len(skipped_below) >= skip_cap:
+                        break
+                    if self.to10(c[0]) >= eff_min:
+                        continue
+                    if not self._overlaps(c, chosen, self.min_gap) and not self._overlaps(c, skipped_below, self.min_gap):
+                        skipped_below.append(c)
+                if len(skipped_below) >= skip_cap:
+                    break
+            skipped_below.sort(key=lambda c: (-c[0], c[1]))
+
+            if not chosen:
+                allow_zero = bool(self.ccfg.get("auto_allow_zero", True))
+                best_cand = skipped_below[0] if skipped_below else None
+                best_score = self.to10(best_cand[0]) if best_cand is not None else None
+                if not allow_zero and best_cand is not None:
+                    chosen = [best_cand]
+                    print(
+                        f"[find] count_mode=auto (max={max_clips}, min_score={eff_min:.1f}): "
+                        f"0 clip(s) met min_score (highest: {best_score:.1f}); "
+                        "keeping top 1 clip because clips.auto_allow_zero=false"
+                    )
+                else:
+                    if best_score is not None:
+                        suggest = max(1.0, round(best_score - 0.1, 1))
+                        print(
+                            f"[find] count_mode=auto (max={max_clips}, min_score={eff_min:.1f}): "
+                            f"selected 0/{max_clips} clip(s) — no moments met min_score={eff_min:.1f} "
+                            f"(highest score found: {best_score:.1f}). "
+                            f"Lower --min-score (e.g. --min-score {suggest:.1f}) or switch to --count-mode fixed."
+                        )
+                    else:
+                        print(
+                            f"[find] count_mode=auto (max={max_clips}, min_score={eff_min:.1f}): "
+                            f"selected 0/{max_clips} clip(s) — no valid {self.min_s:.0f}-{self.max_s:.0f}s "
+                            "candidate windows found."
+                        )
+                    return [], []
+            else:
+                chosen.sort(key=lambda c: c[1])
+                if len(chosen) < max_clips and skipped_below:
+                    next_best = self.to10(skipped_below[0][0])
+                    print(
+                        f"[find] count_mode=auto (max={max_clips}, min_score={eff_min:.1f}): "
+                        f"selected {len(chosen)}/{max_clips} clip(s) — skipped {len(skipped_below)} "
+                        f"lower-scoring candidate(s) (next best: {next_best:.1f})"
+                    )
+                else:
+                    print(
+                        f"[find] count_mode=auto (max={max_clips}, min_score={eff_min:.1f}): "
+                        f"selected {len(chosen)}/{max_clips} clip(s)"
+                    )
+        else:
+            # count_mode == "fixed": pick top max_clips non-overlapping windows regardless of min_score
+            chosen = []
+            for pool in (strict_cands, relaxed_cands):
+                for c in pool:
+                    if len(chosen) >= max_clips:
+                        break
+                    if not self._overlaps(c, chosen, self.min_gap):
+                        chosen.append(c)
+                if len(chosen) >= max_clips:
+                    break
             chosen.sort(key=lambda c: c[1])
+
+            if len(chosen) < max_clips:
+                packed = self._max_pack_fixed(max_clips)
+                if len(packed) > len(chosen):
+                    chosen = packed
+
+            if len(chosen) < max_clips:
+                video_span = max(0.0, self.t_end(self.n - 1) - self.t_start(0))
+                print(
+                    f"[find] warning: count_mode=fixed requested {max_clips} clip(s), but the "
+                    f"{video_span:.0f}s transcript can physically fit at most {len(chosen)} "
+                    f"non-overlapping clip(s) of >={self.min_s:.0f}s"
+                )
+            print(f"[find] count_mode=fixed (target={max_clips}): selected {len(chosen)}/{max_clips} clip(s)")
+
         clips, details = [], []
         used_slug_prefixes: set[str] = set()
         for i, c in enumerate(chosen):
@@ -2319,9 +2602,17 @@ class _Engine:
         return clips, details
 
 
-def auto_select(words: list[dict], profile: AudioProfile | None, cfg: dict, max_clips: int, lang: str = "en"):
+def auto_select(
+    words: list[dict],
+    profile: AudioProfile | None,
+    cfg: dict,
+    max_clips: int,
+    lang: str = "en",
+    count_mode: str = "auto",
+    min_score: float | None = None,
+):
     """Local highlight detector. Returns (clips with float start/end seconds, one explanation string per clip)."""
-    return _Engine(words, profile, cfg, lang=lang).run(max_clips)
+    return _Engine(words, profile, cfg, lang=lang).run(max_clips, count_mode=count_mode, min_score=min_score)
 
 
 # ----------------------------------------------------------------------------- Ollama
@@ -2628,11 +2919,20 @@ def refresh_social_copy(
 
 
 # ----------------------------------------------------------------------------- public entry point
-def find_clips(workspace: Path, cfg: dict, mode: str = "auto", force: bool = False,
-               max_clips: int | None = None, lang: str | None = None) -> list[dict] | None:
-    """Returns the validated clip list, or None when manual mode is still waiting for clips.json."""
+def find_clips(
+    workspace: Path,
+    cfg: dict,
+    mode: str = "auto",
+    force: bool = False,
+    max_clips: int | None = None,
+    lang: str | None = None,
+    count_mode: str | None = None,
+    min_score: float | None = None,
+) -> list[dict] | None:
+    """Returns the validated clip list (possibly [] in auto count_mode), or None when manual mode awaits clips.json."""
     if mode not in MODES:
         raise ValueError(f"unknown mode '{mode}' (use {', '.join(MODES)})")
+    count_mode, eff_min = resolve_count_settings(cfg, count_mode, min_score)
     transcript = workspace / "transcript.txt"
     if not transcript.exists():
         raise FileNotFoundError(f"{transcript} not found - run the transcribe step first")
@@ -2643,6 +2943,7 @@ def find_clips(workspace: Path, cfg: dict, mode: str = "auto", force: bool = Fal
     max_clips = int(max_clips if max_clips is not None else ccfg.get("max_clips", 8))
     if max_clips < 1:
         raise ValueError("max_clips must be at least 1")
+    allow_zero = bool(ccfg.get("auto_allow_zero", True))
     ratio = ccfg.get("dedupe_overlap_ratio", 0.5)
     clips_path = workspace / "clips.json"
 
@@ -2655,10 +2956,17 @@ def find_clips(workspace: Path, cfg: dict, mode: str = "auto", force: bool = Fal
         if t_mtime > c_mtime:
             stale_reason = "transcript.txt is newer than clips.json"
         elif meta is not None and meta.get("clips_mtime_ns") == c_mtime:
+            meta_min = meta.get("min_score")
             if meta.get("max_clips") != max_clips:
                 stale_reason = f"max_clips changed ({meta.get('max_clips')} -> {max_clips})"
             elif meta.get("mode") != mode:
                 stale_reason = f"mode changed ({meta.get('mode')} -> {mode})"
+            elif meta.get("count_mode") != count_mode:
+                stale_reason = f"count_mode changed ({meta.get('count_mode')} -> {count_mode})"
+            elif (count_mode == "auto" or min_score is not None) and (
+                meta_min is None or abs(float(meta_min) - eff_min) > 1e-6
+            ):
+                stale_reason = f"min_score changed ({meta_min} -> {eff_min:g})"
             elif (meta.get("min_seconds") != float(ccfg["min_seconds"])
                   or meta.get("max_seconds") != float(ccfg["max_seconds"])):
                 stale_reason = "clip duration bounds changed"
@@ -2672,12 +2980,25 @@ def find_clips(workspace: Path, cfg: dict, mode: str = "auto", force: bool = Fal
             except ValueError as exc:
                 stale_reason = f"cached clips.json is no longer valid ({exc})"
             else:
-                if meta is None and len(clips) != max_clips:
+                if meta is None and count_mode == "fixed" and len(clips) != max_clips:
                     stale_reason = f"max_clips={max_clips} differs from cached clips.json ({len(clips)} clip(s))"
+                elif meta is None and count_mode == "auto" and (
+                    len(clips) > max_clips
+                    or any(c.get("score") is not None and float(c["score"]) < eff_min for c in clips)
+                ):
+                    stale_reason = f"cached clips.json does not match count_mode=auto (max={max_clips}, min_score={eff_min:g})"
                 else:
                     if meta is None:
-                        _write_clips_meta(workspace, clips_path, transcript, mode, max_clips, ccfg, len(clips))
-                    print(f"[find] {clips_path.name} already exists (max_clips={max_clips}): "
+                        _write_clips_meta(
+                            workspace, clips_path, transcript, mode, max_clips, ccfg, len(clips),
+                            count_mode=count_mode, min_score=eff_min,
+                        )
+                    mode_summary = (
+                        f"count_mode=auto, max_clips={max_clips}, min_score={eff_min:g}"
+                        if count_mode == "auto"
+                        else f"count_mode=fixed, target={max_clips}"
+                    )
+                    print(f"[find] {clips_path.name} already exists ({mode_summary}): "
                           f"reusing {len(clips)} clip(s) (use --force to regenerate)")
                     _print_clips(clips)
                     return clips
@@ -2689,15 +3010,20 @@ def find_clips(workspace: Path, cfg: dict, mode: str = "auto", force: bool = Fal
 
     if mode in ("auto", "hybrid"):
         words = load_words(workspace / "words.json")
-        raw_clips, details = auto_select(words, profile, cfg, max_clips, lang=lang)
-        clips = _finalize(raw_clips, ratio, max_clips)
+        raw_clips, details = auto_select(
+            words, profile, cfg, max_clips, lang=lang, count_mode=count_mode, min_score=eff_min
+        )
+        clips = _finalize(
+            raw_clips, ratio, max_clips, count_mode=count_mode, min_score=eff_min if count_mode == "auto" else None
+        )
         if not clips:
+            if count_mode == "auto" and allow_zero:
+                _clear_stale_clips_on_empty(workspace, clips_path)
+                return []
             raise RuntimeError(
-                "Auto mode found no usable moments. Lower clips.min_seconds, auto.min_score or auto.score_floor in "
-                "config.json, or try --mode ollama.")
-        if len(clips) < max_clips:
-            print(f"[find] only {len(clips)} of {max_clips} clip(s) reached auto.min_score "
-                  f"({acfg.get('min_score', 3.0)}); lower it in config.json for more")
+                "Auto mode found no valid moments that fit clip duration bounds. "
+                "Lower clips.min_seconds in config.json or try --mode ollama."
+            )
         enrich_clips_social_batch(clips, segs, tcfg=tcfg, lang=lang, tagger=tagger, overwrite=True)
         if mode == "hybrid":
             refine_with_ollama(clips, segs, tagger, ocfg, tcfg=tcfg, lang=lang, social_only=False)
@@ -2707,7 +3033,10 @@ def find_clips(workspace: Path, cfg: dict, mode: str = "auto", force: bool = Fal
                 clips, segs, tagger, ocfg, tcfg=tcfg, lang=lang, social_only=True, quiet_unavailable=True
             )
         _save(clips, clips_path, details, backup=True)
-        _write_clips_meta(workspace, clips_path, transcript, mode, max_clips, ccfg, len(clips))
+        _write_clips_meta(
+            workspace, clips_path, transcript, mode, max_clips, ccfg, len(clips),
+            count_mode=count_mode, min_score=eff_min,
+        )
         return clips
 
     if mode == "ollama":
@@ -2717,14 +3046,19 @@ def find_clips(workspace: Path, cfg: dict, mode: str = "auto", force: bool = Fal
         seen_titles: list[str] = []
         seen_tags: list[str] = []
         for i, chunk in enumerate(chunks, 1):
-            rng = per_chunk_range(chunk, cfg, len(chunks), max_clips)
+            rng = per_chunk_range(chunk, cfg, len(chunks), max_clips, count_mode=count_mode, min_score=eff_min)
+            ask_desc = (
+                f"asking for 0-{rng[1]} strong clips, min_score={eff_min:g}"
+                if count_mode == "auto"
+                else f"asking for {rng[0]}-{rng[1]} clips"
+            )
             print(f"[find] chunk {i}/{len(chunks)} ({hms(chunk[0][0])} - {hms(chunk[-1][1])}) -> {active_model} "
-                  f"(asking for {rng[0]}-{rng[1]} clips)")
+                  f"({ask_desc})")
             found = _ask_ollama(
                 ocfg,
                 build_prompt(
                     chunk, i, len(chunks), ccfg, as_object=True, tagger=tagger, per_chunk=rng, lang=lang,
-                    used_titles=seen_titles, used_tags=seen_tags,
+                    used_titles=seen_titles, used_tags=seen_tags, count_mode=count_mode, min_score=eff_min,
                 ),
                 model=active_model,
             )
@@ -2736,16 +3070,81 @@ def find_clips(workspace: Path, cfg: dict, mode: str = "auto", force: bool = Fal
                     if tg.lstrip("#") not in HASHTAG_BANNED_WORDS:
                         seen_tags.append(tg)
             items += found
-        norm = normalize_clips(items, segs, ccfg, snap=True, default_score=5.0, tcfg=tcfg, lang=lang)
+        norm = normalize_clips(items, segs, ccfg, snap=True, default_score=None, tcfg=tcfg, lang=lang)
         kept = dedupe(norm, ratio)
-        enrich_clips_social_batch(
-            kept, segs, tcfg=tcfg, lang=lang, tagger=tagger, overwrite=False, diversify_existing=True
-        )
-        clips = _finalize(kept, ratio, max_clips)
-        if not clips:
-            raise RuntimeError("The model returned no usable clips; try a larger Ollama model or --mode auto")
+
+        if count_mode == "auto":
+            has_scores = any(c.get("score") is not None for c in kept)
+            skipped = (
+                sorted(
+                    [c for c in kept if c.get("score") is not None and float(c["score"]) < eff_min],
+                    key=lambda c: -(c.get("score") or 0.0),
+                )
+                if has_scores
+                else []
+            )
+            clips = _finalize(kept, ratio, max_clips, count_mode="auto", min_score=eff_min)
+            if not clips:
+                best_score = float(skipped[0]["score"]) if skipped else None
+                if not allow_zero and skipped:
+                    top_fallback = [skipped[0]]
+                    enrich_clips_social_batch(
+                        top_fallback, segs, tcfg=tcfg, lang=lang, tagger=tagger,
+                        overwrite=False, diversify_existing=True,
+                    )
+                    clips = _finalize(top_fallback, ratio, 1, count_mode="fixed")
+                    print(
+                        f"[find] count_mode=auto (max={max_clips}, min_score={eff_min:.1f}): "
+                        f"0 clip(s) met min_score (highest: {best_score:.1f}); "
+                        "keeping top 1 clip because clips.auto_allow_zero=false"
+                    )
+                elif allow_zero:
+                    best_note = f" (highest score found: {best_score:.1f})" if best_score is not None else ""
+                    print(
+                        f"[find] count_mode=auto (max={max_clips}, min_score={eff_min:.1f}): "
+                        f"selected 0/{max_clips} clip(s) — no LLM moments met min_score={eff_min:.1f}{best_note}. "
+                        "Lower --min-score or switch to --count-mode fixed."
+                    )
+                    _clear_stale_clips_on_empty(workspace, clips_path)
+                    return []
+                else:
+                    raise RuntimeError("The model returned no usable clips; try a larger Ollama model or --mode auto")
+            else:
+                enrich_clips_social_batch(
+                    clips, segs, tcfg=tcfg, lang=lang, tagger=tagger, overwrite=False, diversify_existing=True
+                )
+                skip_note = (
+                    f" — skipped {len(skipped)} lower-scoring candidate(s) (next best: {float(skipped[0]['score']):.1f})"
+                    if skipped and len(clips) < max_clips
+                    else ""
+                )
+                print(
+                    f"[find] count_mode=auto (max={max_clips}, min_score={eff_min:.1f}): "
+                    f"selected {len(clips)}/{max_clips} clip(s){skip_note}"
+                )
+        else:
+            enrich_clips_social_batch(
+                kept, segs, tcfg=tcfg, lang=lang, tagger=tagger, overwrite=False, diversify_existing=True
+            )
+            clips = _finalize(kept, ratio, max_clips, count_mode="fixed", min_score=None)
+            if not clips:
+                raise RuntimeError("The model returned no usable clips; try a larger Ollama model or --mode auto")
+            if len(clips) < max_clips:
+                video_span = max(0.0, segs[-1][1] - segs[0][0])
+                fit_cap = max(1, int(video_span // max(float(ccfg.get("min_seconds", 25)), 1.0)))
+                reason = (
+                    f"the {video_span:.0f}s transcript fits at most ~{fit_cap} clip(s) of >={float(ccfg['min_seconds']):.0f}s"
+                    if fit_cap < max_clips
+                    else "the model returned fewer non-overlapping clips than requested"
+                )
+                print(f"[find] warning: count_mode=fixed requested {max_clips} clip(s), got {len(clips)} ({reason})")
+            print(f"[find] count_mode=fixed (target={max_clips}): selected {len(clips)}/{max_clips} clip(s)")
+
         _save(clips, clips_path, backup=True)
-        _write_clips_meta(workspace, clips_path, transcript, mode, max_clips, ccfg, len(clips))
+        _write_clips_meta(
+            workspace, clips_path, transcript, mode, max_clips, ccfg, len(clips),
+            count_mode=count_mode, min_score=eff_min,
+        )
         return clips
 
     # manual: write prompts for Claude Web, then read + validate whatever JSON was saved into clips.json
@@ -2759,14 +3158,48 @@ def find_clips(workspace: Path, cfg: dict, mode: str = "auto", force: bool = Fal
     for old in prompts_dir.glob("prompt_*.txt"):
         old.unlink()
     for i, chunk in enumerate(chunks, 1):
-        rng = per_chunk_range(chunk, cfg, len(chunks), max_clips)
-        prompt = build_prompt(chunk, i, len(chunks), ccfg, tagger=tagger, per_chunk=rng, lang=lang)
+        rng = per_chunk_range(chunk, cfg, len(chunks), max_clips, count_mode=count_mode, min_score=eff_min)
+        prompt = build_prompt(
+            chunk, i, len(chunks), ccfg, tagger=tagger, per_chunk=rng, lang=lang,
+            count_mode=count_mode, min_score=eff_min,
+        )
         (prompts_dir / f"prompt_{i:02d}.txt").write_text(prompt, encoding="utf-8")
     print(f"[find] wrote {len(chunks)} prompt file(s) to {prompts_dir}/"
           + (" (with audio tags)" if tagger else ""))
 
     if clips_path.exists():
-        clips = read_clips(clips_path, segs, ccfg, max_clips, tcfg=tcfg, lang=lang)
+        raw_items = _parse_model_output(clips_path.read_text(encoding="utf-8"))
+        if raw_items is None:
+            raise ValueError(f"{clips_path} does not contain valid JSON")
+        norm = normalize_clips(raw_items, segs, ccfg, snap=False, tcfg=tcfg, lang=lang)
+        kept = dedupe(norm, ratio)
+        if count_mode == "auto":
+            has_scores = any(c.get("score") is not None for c in kept)
+            skipped = (
+                sorted(
+                    [c for c in kept if c.get("score") is not None and float(c["score"]) < eff_min],
+                    key=lambda c: -(c.get("score") or 0.0),
+                )
+                if has_scores
+                else []
+            )
+            clips = _finalize(kept, ratio, max_clips, count_mode="auto", min_score=eff_min)
+            if not clips:
+                best_score = float(skipped[0]["score"]) if skipped else None
+                if allow_zero:
+                    best_note = f" (highest score found: {best_score:.1f})" if best_score is not None else ""
+                    print(
+                        f"[find] count_mode=auto (max={max_clips}, min_score={eff_min:.1f}): "
+                        f"selected 0/{max_clips} clip(s) from {clips_path.name} — "
+                        f"no moments met min_score={eff_min:.1f}{best_note}."
+                    )
+                    _clear_stale_clips_on_empty(workspace, clips_path)
+                    return []
+                raise ValueError(f"{clips_path} contains no clips meeting min_score={eff_min:.1f}")
+        else:
+            clips = _finalize(kept, ratio, max_clips, count_mode="fixed", min_score=None)
+            if not clips:
+                raise ValueError(f"{clips_path} contains no usable clips (check timestamps against transcript.txt)")
         enrich_clips_social_batch(
             clips, segs, tcfg=tcfg, lang=lang, tagger=tagger, overwrite=False, diversify_existing=True
         )
@@ -2774,11 +3207,16 @@ def find_clips(workspace: Path, cfg: dict, mode: str = "auto", force: bool = Fal
         _save(clips, clips_path, backup=True)  # rewrite as one clean, merged, validated array
         return clips
 
+    keep_rule = (
+        f"up to {max_clips} clips scoring >= {eff_min:.1f} are kept"
+        if count_mode == "auto"
+        else f"the best {max_clips} by score are kept"
+    )
     print(
         "\n[find] Waiting for clips.json:\n"
         f"  1. Paste each prompt_XX.txt from {prompts_dir}/ into Claude Web.\n"
         f"  2. Save the JSON replies into {clips_path} (pasting them one after another is fine, they get merged;\n"
-        f"     the best {max_clips} by score are kept).\n"
+        f"     {keep_rule}).\n"
         "  3. Re-run with --step find (to validate) or --step render."
     )
     return None

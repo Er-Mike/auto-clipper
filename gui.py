@@ -40,6 +40,12 @@ SPLIT_PRESET_OPTIONS = [
     "custom",
 ]
 MODE_OPTIONS = ["auto", "hybrid", "ollama", "manual"]
+COUNT_MODE_LABELS: dict[str, str] = {
+    "auto": "Auto (up to max)",
+    "fixed": "Fixed (exact)",
+}
+COUNT_MODE_BY_LABEL: dict[str, str] = {v: k for k, v in COUNT_MODE_LABELS.items()}
+COUNT_MODE_OPTIONS = list(COUNT_MODE_LABELS.values())
 LANGUAGE_OPTIONS = ["en", "it"]
 WHISPER_MODEL_OPTIONS = ["small.en", "medium.en", "large-v3-turbo"]
 PUBLISH_INTERVAL_OPTIONS = [
@@ -975,8 +981,8 @@ class AutoClipperApp(ctk.CTk):
         super().__init__(fg_color=BG_ROOT, className="auto-clipper")
 
         self.title("Auto-Clipper")
-        self.geometry("1140x890")
-        self.minsize(940, 730)
+        self.geometry("1140x920")
+        self.minsize(940, 760)
 
         self._icon_photo: tk.PhotoImage | None = None
         self._header_icon: ctk.CTkImage | None = None
@@ -1006,6 +1012,14 @@ class AutoClipperApp(ctk.CTk):
             default_max_clips = max(1, int(clips_cfg.get("max_clips", 8)))
         except (TypeError, ValueError):
             default_max_clips = 8
+        default_count_mode = str(clips_cfg.get("count_mode", "auto")).strip().lower()
+        if default_count_mode not in COUNT_MODE_LABELS:
+            default_count_mode = "auto"
+        try:
+            raw_min_q = float(clips_cfg.get("auto_min_score", 6.0))
+            default_min_score = round(min(9.5, max(1.0, raw_min_q)) * 2.0) / 2.0
+        except (TypeError, ValueError):
+            default_min_score = 6.0
 
         model_choices = list(WHISPER_MODEL_OPTIONS)
         if current_whisper_model not in model_choices:
@@ -1017,7 +1031,9 @@ class AutoClipperApp(ctk.CTk):
         self.layout_var = tk.StringVar(value="smart_split")
         self.split_preset_var = tk.StringVar(value="cam_bottom_left")
         self.mode_var = tk.StringVar(value="auto")
+        self.count_mode_label_var = tk.StringVar(value=COUNT_MODE_LABELS[default_count_mode])
         self.max_clips_var = tk.StringVar(value=str(default_max_clips))
+        self.min_score_var = tk.DoubleVar(value=default_min_score)
         self.lang_var = tk.StringVar(value=current_lang)
         self.only_var = tk.StringVar(value="")
         self.whisper_model_var = tk.StringVar(value=current_whisper_model)
@@ -1279,35 +1295,154 @@ class AutoClipperApp(ctk.CTk):
             command=self._on_whisper_model_change,
         )
 
-        # Row 2: Language | Max Clips | Only Clips (--only)
+        # Row 2: Clip Count Mode | Max/Fixed Clips | Min Quality (colspan=2)
         self._make_dropdown(
             card,
             row=2,
             col=0,
-            label="Language",
-            variable=self.lang_var,
-            values=LANGUAGE_OPTIONS,
-            bottom_pad=12,
+            label="Clip Count Mode",
+            variable=self.count_mode_label_var,
+            values=COUNT_MODE_OPTIONS,
+            command=self._on_count_mode_change,
         )
-        self._max_clips_entry = self._make_entry(
+        self._max_clips_entry, self._max_clips_label = self._make_labeled_entry(
             card,
             row=2,
             col=1,
             label="Max Clips",
             variable=self.max_clips_var,
             placeholder=str(default_max_clips),
+        )
+        self._build_min_quality_cell(card, row=2, col=2, colspan=2)
+
+        # Row 3: Language | Only Clips (--only)
+        self._make_dropdown(
+            card,
+            row=3,
+            col=0,
+            label="Language",
+            variable=self.lang_var,
+            values=LANGUAGE_OPTIONS,
             bottom_pad=12,
         )
         self._make_entry(
             card,
-            row=2,
-            col=2,
-            colspan=2,
+            row=3,
+            col=1,
+            colspan=3,
             label="Only Clips (--only, optional)",
             variable=self.only_var,
             placeholder="Leave empty for all, or e.g. 1,2 or 2-4",
             bottom_pad=12,
         )
+        self._sync_count_mode_ui()
+
+    def _current_count_mode(self) -> str:
+        return COUNT_MODE_BY_LABEL.get(self.count_mode_label_var.get(), "auto")
+
+    def _on_count_mode_change(self, _choice: str) -> None:
+        self._sync_count_mode_ui()
+
+    def _on_min_quality_change(self, raw_val: float) -> None:
+        snapped = round(min(9.5, max(1.0, float(raw_val))) * 2.0) / 2.0
+        self.min_score_var.set(snapped)
+        self._min_quality_badge.configure(text=f"{snapped:.1f}")
+
+    def _sync_count_mode_ui(self) -> None:
+        is_auto = self._current_count_mode() == "auto"
+        self._max_clips_label.configure(text="Max Clips" if is_auto else "Fixed Clips")
+        if is_auto:
+            self._min_quality_slider.configure(
+                state="normal",
+                progress_color=BTN_PRIMARY,
+                button_color=BTN_PRIMARY,
+                button_hover_color=BTN_PRIMARY_HOVER,
+            )
+            self._min_quality_title_label.configure(text_color=TEXT_MUTED)
+            self._min_quality_hint_label.configure(text="higher = stricter", text_color=TEXT_DIM)
+            self._min_quality_badge.configure(text_color=TEXT_PRIMARY, border_color=BORDER_INPUT)
+        else:
+            self._min_quality_slider.configure(
+                state="disabled",
+                progress_color=BORDER_SUBTLE,
+                button_color=TEXT_DIM,
+                button_hover_color=TEXT_DIM,
+            )
+            self._min_quality_title_label.configure(text_color=TEXT_DIM)
+            self._min_quality_hint_label.configure(text="ignored in Fixed mode", text_color=TEXT_DIM)
+            self._min_quality_badge.configure(text_color=TEXT_DIM, border_color=BORDER_SUBTLE)
+
+    def _build_min_quality_cell(
+        self,
+        parent: ctk.CTkFrame,
+        *,
+        row: int,
+        col: int,
+        colspan: int = 2,
+        bottom_pad: int = 8,
+    ) -> None:
+        cell = ctk.CTkFrame(parent, fg_color="transparent")
+        cell.grid(
+            row=row, column=col, columnspan=colspan, sticky="ew", padx=12, pady=(2, bottom_pad)
+        )
+        cell.grid_columnconfigure(0, weight=1)
+
+        hdr = ctk.CTkFrame(cell, fg_color="transparent")
+        hdr.grid(row=0, column=0, sticky="ew", pady=(0, 3))
+        hdr.grid_columnconfigure(0, weight=1)
+
+        self._min_quality_title_label = ctk.CTkLabel(
+            hdr, text="Min Quality (1.0–9.5)", text_color=TEXT_MUTED, font=ctk.CTkFont(size=12)
+        )
+        self._min_quality_title_label.grid(row=0, column=0, sticky="w")
+
+        self._min_quality_hint_label = ctk.CTkLabel(
+            hdr, text="higher = stricter", text_color=TEXT_DIM, font=ctk.CTkFont(size=11)
+        )
+        self._min_quality_hint_label.grid(row=0, column=1, sticky="e")
+
+        ctrl = ctk.CTkFrame(
+            cell,
+            height=34,
+            fg_color=BG_INPUT,
+            corner_radius=6,
+            border_width=1,
+            border_color=BORDER_INPUT,
+        )
+        ctrl.grid(row=1, column=0, sticky="ew")
+        ctrl.grid_propagate(False)
+        ctrl.grid_columnconfigure(0, weight=1)
+        ctrl.grid_rowconfigure(0, weight=1)
+
+        self._min_quality_slider = ctk.CTkSlider(
+            ctrl,
+            from_=1.0,
+            to=9.5,
+            number_of_steps=17,
+            variable=self.min_score_var,
+            command=self._on_min_quality_change,
+            height=16,
+            fg_color=BORDER_SUBTLE,
+            progress_color=BTN_PRIMARY,
+            button_color=BTN_PRIMARY,
+            button_hover_color=BTN_PRIMARY_HOVER,
+        )
+        self._min_quality_slider.grid(row=0, column=0, sticky="ew", padx=(12, 8))
+
+        self._min_quality_badge = ctk.CTkButton(
+            ctrl,
+            text=f"{self.min_score_var.get():.1f}",
+            width=48,
+            height=24,
+            corner_radius=5,
+            fg_color=BG_CARD,
+            hover=False,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family="DejaVu Sans Mono", size=12, weight="bold"),
+        )
+        self._min_quality_badge.grid(row=0, column=1, padx=(0, 8))
 
     def _make_dropdown(
         self,
@@ -1346,7 +1481,7 @@ class AutoClipperApp(ctk.CTk):
         menu.grid(row=1, column=0, sticky="ew")
         return menu
 
-    def _make_entry(
+    def _make_labeled_entry(
         self,
         parent: ctk.CTkFrame,
         *,
@@ -1357,16 +1492,17 @@ class AutoClipperApp(ctk.CTk):
         placeholder: str,
         colspan: int = 1,
         bottom_pad: int = 8,
-    ) -> ctk.CTkEntry:
+    ) -> tuple[ctk.CTkEntry, ctk.CTkLabel]:
         cell = ctk.CTkFrame(parent, fg_color="transparent")
         cell.grid(
             row=row, column=col, columnspan=colspan, sticky="ew", padx=12, pady=(2, bottom_pad)
         )
         cell.grid_columnconfigure(0, weight=1)
 
-        ctk.CTkLabel(
+        lbl = ctk.CTkLabel(
             cell, text=label, text_color=TEXT_MUTED, font=ctk.CTkFont(size=12)
-        ).grid(row=0, column=0, sticky="w", pady=(0, 3))
+        )
+        lbl.grid(row=0, column=0, sticky="w", pady=(0, 3))
 
         entry = ctk.CTkEntry(
             cell,
@@ -1379,6 +1515,30 @@ class AutoClipperApp(ctk.CTk):
             font=ctk.CTkFont(size=13),
         )
         entry.grid(row=1, column=0, sticky="ew")
+        return entry, lbl
+
+    def _make_entry(
+        self,
+        parent: ctk.CTkFrame,
+        *,
+        row: int,
+        col: int,
+        label: str,
+        variable: tk.StringVar,
+        placeholder: str,
+        colspan: int = 1,
+        bottom_pad: int = 8,
+    ) -> ctk.CTkEntry:
+        entry, _ = self._make_labeled_entry(
+            parent,
+            row=row,
+            col=col,
+            label=label,
+            variable=variable,
+            placeholder=placeholder,
+            colspan=colspan,
+            bottom_pad=bottom_pad,
+        )
         return entry
 
     def _build_tiktok_card(self) -> None:
@@ -1826,6 +1986,8 @@ class AutoClipperApp(ctk.CTk):
         preview_split: bool = False,
         dry_run_tiktok: bool = False,
     ) -> list[str] | None:
+        count_mode = self._current_count_mode()
+        clips_field_label = "Max Clips" if count_mode == "auto" else "Fixed Clips"
         cfg_default = str(self._load_config().get("clips", {}).get("max_clips", 8))
         max_clips_raw = self.max_clips_var.get().strip() or cfg_default
         try:
@@ -1834,7 +1996,7 @@ class AutoClipperApp(ctk.CTk):
                 raise ValueError
         except ValueError:
             self._append_log(
-                f"[gui] error: Max Clips must be a positive integer (got {max_clips_raw!r}).\n"
+                f"[gui] error: {clips_field_label} must be a positive integer (got {max_clips_raw!r}).\n"
             )
             self._set_status("Error")
             return None
@@ -1888,7 +2050,11 @@ class AutoClipperApp(ctk.CTk):
 
         cmd.extend(["--lang", self.lang_var.get()])
         cmd.extend(["--mode", self.mode_var.get()])
+        cmd.extend(["--count-mode", count_mode])
         cmd.extend(["--max-clips", str(max_clips)])
+        if count_mode == "auto":
+            min_q = round(min(9.5, max(1.0, float(self.min_score_var.get()))) * 2.0) / 2.0
+            cmd.extend(["--min-score", f"{min_q:.1f}"])
         cmd.extend(["--layout", self.layout_var.get()])
         cmd.extend(["--split-preset", self.split_preset_var.get()])
 

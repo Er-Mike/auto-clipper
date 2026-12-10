@@ -21,6 +21,10 @@
     "auto_social_copy": true
   },
   "clips": {
+    "_note": "count_mode: 'auto' treats max_clips as an upper limit and only keeps moments scoring >= auto_min_score (1-10); 'fixed' picks the top max_clips non-overlapping moments regardless of score.",
+    "count_mode": "auto",
+    "auto_min_score": 6.0,
+    "auto_allow_zero": true,
     "min_seconds": 25,
     "max_seconds": 60,
     "max_clips": 8,
@@ -31,7 +35,7 @@
     "per_chunk_max": 6
   },
   "auto": {
-    "_note": "Settings of --mode auto / hybrid and of the [LOUD REACTION]-style tags. weights are relative (they get normalised); score_floor/score_ceiling map the raw 0-1 score onto 1-10; min_score only applies once min_clips clips are selected.",
+    "_note": "Settings of --mode auto / hybrid and of the [LOUD REACTION]-style tags. weights are relative (they get normalised); score_floor/score_ceiling map the raw 0-1 score onto 1-10. In clips.count_mode='auto', clips.auto_min_score filters candidates strictly and min_clips is ignored.",
     "window_seconds": 0.5,
     "min_scale_db": 2.5,
     "weights": {
@@ -42,7 +46,7 @@
     "sentence_gap_seconds": 0.7,
     "max_gap_seconds": 4.0,
     "min_gap_seconds": 2.0,
-    "min_clips": 3,
+    "min_clips": 0,
     "min_score": 3.0,
     "score_floor": 0.2,
     "score_ceiling": 0.72,

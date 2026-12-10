@@ -39,7 +39,16 @@ def build_parser() -> argparse.ArgumentParser:
                         "hybrid = auto + Ollama polishes titles/hooks when it is running; "
                         "ollama = local LLM picks the clips; manual = prompt files for Claude Web")
     p.add_argument("--max-clips", type=int, default=None,
-                   help="Maximum number of clips to keep, best score first (default: clips.max_clips in config.json)")
+                   help="In count-mode 'auto': maximum clips allowed (fewer if not enough strong moments). "
+                        "In count-mode 'fixed': exact target number of clips "
+                        "(default: clips.max_clips in config.json)")
+    p.add_argument("--count-mode", choices=clip_finder.COUNT_MODES, default=None,
+                   help="Clip count strategy: auto = quality-first upper limit requiring >= --min-score "
+                        "(default: clips.count_mode in config.json); "
+                        "fixed = exact target number of clips ranked by score")
+    p.add_argument("--min-score", type=float, default=None,
+                   help="Minimum 1-10 quality score required in --count-mode auto "
+                        "(default: clips.auto_min_score in config.json; ignored in fixed mode)")
     p.add_argument("--layout", choices=LAYOUTS, default="smart_face",
                    help="Reframing layout (smart_split = scene-aware split-screen for streams / reaction videos)")
     p.add_argument("--step", choices=(*STEPS, "cover", "copy", "publish", "all"), default="all",
@@ -113,6 +122,9 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     max_clips = args.max_clips if args.max_clips is not None else int(cfg["clips"].get("max_clips", 8))
     if max_clips < 1:
         parser.error("--max-clips must be at least 1")
+    if args.min_score is not None and not (1.0 <= args.min_score <= 10.0):
+        parser.error("--min-score must be between 1.0 and 10.0")
+    count_mode, min_score = clip_finder.resolve_count_settings(cfg, args.count_mode, args.min_score)
 
     if args.tiktok_disconnect:
         if not tiktok.disconnect_account(workspace, cfg):
@@ -183,16 +195,55 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         transcriber.transcribe(workspace, cfg["whisper"], args.lang, args.force)
 
     if "find" in steps:
-        clips = clip_finder.find_clips(workspace, cfg, args.mode, args.force, max_clips, lang=args.lang)
+        if args.min_score is not None and count_mode == "fixed":
+            print("[main] note: --min-score is ignored when --count-mode is 'fixed'")
+        clips = clip_finder.find_clips(
+            workspace,
+            cfg,
+            args.mode,
+            args.force,
+            max_clips,
+            lang=args.lang,
+            count_mode=count_mode,
+            min_score=min_score,
+        )
         if clips is None:  # manual mode, still waiting for the pasted JSON
             if "render" in steps:
                 print("[main] stopping before render: save clips.json first, then run --step render")
             return 0
+        if len(clips) == 0:  # count_mode='auto' found 0 clips meeting min_score
+            if "render" in steps or want_publish:
+                print(
+                    f"[main] 0 clips met the quality bar (min_score={min_score:.1f}) — "
+                    "skipping render and publish"
+                )
+            return 0
 
     if "render" in steps:
-        if ("find" not in steps and args.max_clips is not None and not only
-                and clip_finder.clips_need_refresh(workspace, cfg, args.mode, max_clips)):
-            clip_finder.find_clips(workspace, cfg, args.mode, args.force, max_clips, lang=args.lang)
+        if (
+            "find" not in steps
+            and (args.max_clips is not None or args.count_mode is not None or args.min_score is not None)
+            and not only
+            and clip_finder.clips_need_refresh(
+                workspace, cfg, args.mode, max_clips, count_mode=count_mode, min_score=min_score
+            )
+        ):
+            refreshed = clip_finder.find_clips(
+                workspace,
+                cfg,
+                args.mode,
+                args.force,
+                max_clips,
+                lang=args.lang,
+                count_mode=count_mode,
+                min_score=min_score,
+            )
+            if refreshed is not None and len(refreshed) == 0:
+                print(
+                    f"[main] 0 clips met the quality bar (min_score={min_score:.1f}) — "
+                    "skipping render and publish"
+                )
+                return 0
         make_covers = None if not args.no_cover else False
         render_cap = args.max_clips if not only else None
         done, failed = renderer.render_all(workspace, output, cfg, args.layout, args.split_preset,
