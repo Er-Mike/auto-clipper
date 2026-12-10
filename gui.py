@@ -25,6 +25,7 @@ from PIL import Image
 import clip_finder
 import instagram_pub
 import llm_client
+import profiles
 import publisher
 import renderer
 import review_utils
@@ -130,6 +131,7 @@ _PREFIX_TO_STEP: dict[str, str] = {
     "scheduler": "publish",
 }
 QUEUE_PLACEHOLDER = "Paste one or more YouTube/Twitch URLs or local video paths (one per line)"
+DEFAULT_PROFILE_LABEL = "Default (config.json)"
 PROTECTED_WORKSPACE_FILES = frozenset(
     {
         tiktok.AUTH_FILENAME,
@@ -140,6 +142,7 @@ PROTECTED_WORKSPACE_FILES = frozenset(
         "publish_queue.json",
         ".publish_queue.lock",
         llm_client.KEYS_FILENAME,
+        profiles.PROFILES_FILENAME,
         scheduler.TICK_LOCK_FILENAME,
         scheduler.SCHEDULER_LOG_FILENAME,
     }
@@ -185,6 +188,7 @@ def _protected_workspace_paths(workspace: Path) -> set[Path]:
         (workspace / "publish_queue.json").resolve(),
         (workspace / llm_client.KEYS_FILENAME).resolve(),
         llm_client.keys_path(workspace).resolve(),
+        profiles.profiles_path(workspace).resolve(),
     }
 
 
@@ -279,30 +283,43 @@ def _clear_workspace_cache(workspace: Path) -> tuple[int, int, list[str]]:
 
 
 class SplitPreviewWindow(ctk.CTkToplevel):
-    """Resizable dark-mode window displaying workspace/split_preview.png (and source grid)."""
+    """Resizable dark-mode window displaying workspace/split_preview.png, Social Safe-Zone Overlay, and source grid."""
 
-    def __init__(self, master: ctk.CTk, preview_path: Path, source_grid_path: Path) -> None:
+    def __init__(
+        self,
+        master: ctk.CTk,
+        preview_path: Path,
+        source_grid_path: Path,
+        *,
+        safe_zone_path: Path | None = None,
+        cfg_provider=None,
+        layout_provider=None,
+    ) -> None:
         super().__init__(master, fg_color=BG_ROOT)
-        self.title("Auto-Clipper — Split Preview")
-        self.geometry("980x820")
-        self.minsize(640, 520)
+        self.title("Auto-Clipper — Split & Safe-Zone Preview")
+        self.geometry("1020x860")
+        self.minsize(680, 540)
 
         self._preview_path = preview_path
         self._source_grid_path = source_grid_path
+        self._safe_zone_path = safe_zone_path or (preview_path.parent / "split_preview_safezone.png")
+        self._cfg_provider = cfg_provider
+        self._layout_provider = layout_provider
         self._active_path = preview_path
         self._pil_image: Image.Image | None = None
         self._ctk_image: ctk.CTkImage | None = None
         self._resize_after_id: str | None = None
+        self.safe_zone_var = tk.BooleanVar(value=True)
 
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(1, weight=1)
+        self.grid_rowconfigure(2, weight=1)
 
         # Header toolbar
         bar = ctk.CTkFrame(
             self, fg_color=BG_CARD, corner_radius=10, border_width=1, border_color=BORDER_SUBTLE
         )
-        bar.grid(row=0, column=0, sticky="ew", padx=14, pady=(14, 8))
-        bar.grid_columnconfigure(1, weight=1)
+        bar.grid(row=0, column=0, sticky="ew", padx=14, pady=(14, 6))
+        bar.grid_columnconfigure(2, weight=1)
 
         self._view_selector = ctk.CTkSegmentedButton(
             bar,
@@ -314,13 +331,32 @@ class SplitPreviewWindow(ctk.CTkToplevel):
             unselected_color=BG_INPUT,
             unselected_hover_color=BTN_SECONDARY_HOVER,
         )
-        self._view_selector.grid(row=0, column=0, padx=12, pady=10, sticky="w")
+        self._view_selector.grid(row=0, column=0, padx=(12, 10), pady=10, sticky="w")
         self._view_selector.set("Split Preview")
+
+        self._safe_zone_cb = ctk.CTkCheckBox(
+            bar,
+            text="Safe-Zone Overlay",
+            variable=self.safe_zone_var,
+            checkbox_width=18,
+            checkbox_height=18,
+            border_color=BORDER_INPUT,
+            fg_color=BTN_TEAL,
+            hover_color=BTN_TEAL_HOVER,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._on_toggle_safe_zone,
+        )
+        self._safe_zone_cb.grid(row=0, column=1, padx=(0, 10), pady=10, sticky="w")
+        attach_tooltip(
+            self._safe_zone_cb,
+            "Show TikTok / Instagram Reels / YouTube Shorts UI blind spots plus live Hook Banner, Subtitle, and Watermark guides.",
+        )
 
         self._meta_label = ctk.CTkLabel(
             bar, text="", text_color=TEXT_MUTED, font=ctk.CTkFont(size=12)
         )
-        self._meta_label.grid(row=0, column=1, padx=10, pady=10, sticky="w")
+        self._meta_label.grid(row=0, column=2, padx=8, pady=10, sticky="w")
 
         ctk.CTkButton(
             bar,
@@ -332,13 +368,28 @@ class SplitPreviewWindow(ctk.CTkToplevel):
             border_width=1,
             border_color=BORDER_INPUT,
             command=self._open_external,
-        ).grid(row=0, column=2, padx=(6, 12), pady=10)
+        ).grid(row=0, column=3, padx=(6, 12), pady=10)
+
+        # Compact safe-zone color legend bar
+        self._legend_bar = ctk.CTkFrame(
+            self, fg_color=BG_CARD, corner_radius=8, border_width=1, border_color=BORDER_SUBTLE
+        )
+        self._legend_bar.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 6))
+        ctk.CTkLabel(
+            self._legend_bar,
+            text=(
+                "SAFE-ZONE LEGEND:   ■ Red/Orange = TikTok / Reels / Shorts UI Blind Spots   •   "
+                "■ Cyan = Opening Hook Banner   •   ■ Green = Subtitles   •   ■ Purple = Watermark"
+            ),
+            text_color=TEXT_MUTED,
+            font=ctk.CTkFont(size=11),
+        ).grid(row=0, column=0, sticky="w", padx=12, pady=5)
 
         # Image canvas frame
         self._canvas_frame = ctk.CTkFrame(
             self, fg_color=BG_CONSOLE, corner_radius=10, border_width=1, border_color=BORDER_SUBTLE
         )
-        self._canvas_frame.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 14))
+        self._canvas_frame.grid(row=2, column=0, sticky="nsew", padx=14, pady=(0, 14))
         self._canvas_frame.grid_columnconfigure(0, weight=1)
         self._canvas_frame.grid_rowconfigure(0, weight=1)
 
@@ -346,7 +397,7 @@ class SplitPreviewWindow(ctk.CTkToplevel):
         self._image_label.grid(row=0, column=0, sticky="nsew", padx=12, pady=12)
         self._canvas_frame.bind("<Configure>", self._on_canvas_configure)
 
-        self.refresh_images(preview_path, source_grid_path)
+        self.refresh_images(preview_path, source_grid_path, safe_zone_path=self._safe_zone_path)
         self.after(80, self._bring_to_front)
 
     def _bring_to_front(self) -> None:
@@ -354,14 +405,33 @@ class SplitPreviewWindow(ctk.CTkToplevel):
             self.lift()
             self.focus_force()
 
-    def refresh_images(self, preview_path: Path, source_grid_path: Path) -> None:
+    def refresh_images(
+        self,
+        preview_path: Path,
+        source_grid_path: Path,
+        *,
+        safe_zone_path: Path | None = None,
+    ) -> None:
         self._preview_path = preview_path
         self._source_grid_path = source_grid_path
+        self._safe_zone_path = safe_zone_path or (preview_path.parent / "split_preview_safezone.png")
         if self._view_selector.get().startswith("Source") and source_grid_path.exists():
             self._active_path = source_grid_path
         else:
             self._view_selector.set("Split Preview")
             self._active_path = preview_path
+        self._sync_legend_visibility()
+        self._load_active_image()
+
+    def _sync_legend_visibility(self) -> None:
+        show = bool(self.safe_zone_var.get()) and not self._view_selector.get().startswith("Source")
+        if show:
+            self._legend_bar.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 6))
+        else:
+            self._legend_bar.grid_remove()
+
+    def _on_toggle_safe_zone(self) -> None:
+        self._sync_legend_visibility()
         self._load_active_image()
 
     def _on_switch_view(self, choice: str) -> None:
@@ -375,6 +445,7 @@ class SplitPreviewWindow(ctk.CTkToplevel):
             self._active_path = self._source_grid_path
         else:
             self._active_path = self._preview_path
+        self._sync_legend_visibility()
         self._load_active_image()
 
     def _load_active_image(self) -> None:
@@ -385,10 +456,36 @@ class SplitPreviewWindow(ctk.CTkToplevel):
             )
             self._meta_label.configure(text="")
             return
+
+        is_source = self._view_selector.get().startswith("Source")
+        use_safe = bool(self.safe_zone_var.get()) and not is_source
+
         with Image.open(self._active_path) as img:
-            self._pil_image = img.convert("RGB")
+            base_pil = img.convert("RGB")
+
+        shown_name = self._active_path.name
+        if use_safe:
+            w, h = base_pil.size
+            is_pure_9_16 = h > 0 and abs((w / h) - (9.0 / 16.0)) < 0.04
+            if is_pure_9_16 and self._cfg_provider is not None:
+                # Single 9:16 preview: composite live using active Creator Profile / config so guides always match!
+                eff_cfg = self._cfg_provider()
+                cur_layout = self._layout_provider() if self._layout_provider is not None else "split"
+                self._pil_image = profiles.draw_safe_zone_pil(
+                    base_pil, eff_cfg, layout=cur_layout, show_guides=True
+                )
+                shown_name = f"{self._active_path.name} + Safe-Zone Overlay"
+            elif self._safe_zone_path.exists():
+                with Image.open(self._safe_zone_path) as sz_img:
+                    self._pil_image = sz_img.convert("RGB")
+                shown_name = self._safe_zone_path.name
+            else:
+                self._pil_image = base_pil
+        else:
+            self._pil_image = base_pil
+
         w, h = self._pil_image.size
-        self._meta_label.configure(text=f"{self._active_path.name}  ({w} × {h} px)")
+        self._meta_label.configure(text=f"{shown_name}  ({w} × {h} px)")
         self._render_scaled()
 
     def _on_canvas_configure(self, _event: tk.Event) -> None:
@@ -413,9 +510,16 @@ class SplitPreviewWindow(ctk.CTkToplevel):
         self._image_label.configure(image=self._ctk_image, text="")
 
     def _open_external(self) -> None:
-        if self._active_path.exists():
+        target = self._active_path
+        if (
+            self.safe_zone_var.get()
+            and not self._view_selector.get().startswith("Source")
+            and self._safe_zone_path.exists()
+        ):
+            target = self._safe_zone_path
+        if target.exists():
             subprocess.Popen(
-                ["xdg-open", str(self._active_path)],
+                ["xdg-open", str(target)],
                 start_new_session=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -4090,6 +4194,9 @@ class AutoClipperApp(ctk.CTk):
         self._review_window: ClipReviewWindow | None = None
         self._llm_window: LLMSettingsWindow | None = None
         self._publish_window = None
+        self._profile_window = None
+        self._active_profile_slug: str = ""
+        self._profile_slug_by_label: dict[str, str] = {}
         self._copy_feedback_after_id: str | None = None
         self._action_buttons: list[ctk.CTkButton] = []
         self._settings_collapsed = False
@@ -4153,8 +4260,10 @@ class AutoClipperApp(ctk.CTk):
         self.normalize_audio_var = tk.BooleanVar(value=bool(audio_cfg.get("normalize", True)))
         self.cut_silences_var = tk.BooleanVar(value=bool(audio_cfg.get("cut_silences", False)))
         self.pause_for_review_var = tk.BooleanVar(value=False)
+        self.profile_label_var = tk.StringVar(value=DEFAULT_PROFILE_LABEL)
 
         self._build_ui(model_choices, default_max_clips)
+        self.refresh_creator_profiles_ui(apply_active=True)
         self._refresh_source_hint()
         self.refresh_platform_statuses()
         self._refresh_llm_badge()
@@ -4604,6 +4713,47 @@ class AutoClipperApp(ctk.CTk):
         )
         self._settings_summary_lbl.grid(row=0, column=1, sticky="w", padx=(12, 8))
 
+        prof_wrap = ctk.CTkFrame(hdr, fg_color="transparent")
+        prof_wrap.grid(row=0, column=2, sticky="e", padx=(0, 8))
+        ctk.CTkLabel(
+            prof_wrap,
+            text="Creator Profile:",
+            text_color=TEXT_MUTED,
+            font=ctk.CTkFont(size=11),
+        ).grid(row=0, column=0, padx=(0, 6))
+        self._profile_menu = ctk.CTkOptionMenu(
+            prof_wrap,
+            variable=self.profile_label_var,
+            values=[DEFAULT_PROFILE_LABEL],
+            width=180,
+            height=24,
+            fg_color=BG_INPUT,
+            button_color=BTN_SECONDARY,
+            button_hover_color=BTN_SECONDARY_HOVER,
+            dropdown_fg_color=BG_CARD,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._on_profile_dropdown_change,
+        )
+        self._profile_menu.grid(row=0, column=1, padx=(0, 6))
+        attach_tooltip(
+            self._profile_menu,
+            "Switch saved Creator / Channel Profiles (layout, webcam box, subtitle style, hook banner, watermark, hashtags) without modifying global config.json.",
+        )
+        self._profiles_btn = ctk.CTkButton(
+            prof_wrap,
+            text="Profiles",
+            width=72,
+            height=24,
+            fg_color=BTN_SECONDARY,
+            hover_color=BTN_SECONDARY_HOVER,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._open_profile_manager,
+        )
+        self._profiles_btn.grid(row=0, column=2)
+
         self._toggle_settings_btn = ctk.CTkButton(
             hdr,
             text="▾ Compact",
@@ -4616,7 +4766,7 @@ class AutoClipperApp(ctk.CTk):
             font=ctk.CTkFont(size=11),
             command=self._toggle_settings_body,
         )
-        self._toggle_settings_btn.grid(row=0, column=2, sticky="e")
+        self._toggle_settings_btn.grid(row=0, column=3, sticky="e")
         attach_tooltip(self._toggle_settings_btn, "Collapse settings to maximize Live Pipeline Output height on smaller screens.")
 
         body = ctk.CTkFrame(card, fg_color="transparent")
@@ -5629,6 +5779,88 @@ class AutoClipperApp(ctk.CTk):
         else:
             self._llm_window = LLMSettingsWindow(self)
 
+    def _effective_config(self) -> dict:
+        cfg = self._load_config()
+        if self._active_profile_slug:
+            prof = profiles.get_profile(self._workspace_dir(), self._active_profile_slug)
+            if prof is not None:
+                return profiles.apply_profile_to_config(cfg, prof)
+        return cfg
+
+    def _open_profile_manager(self) -> None:
+        import profile_gui
+
+        if self._profile_window is not None and self._profile_window.winfo_exists():
+            self._profile_window.refresh_profiles_list()
+            self._profile_window.lift()
+            self._profile_window.focus_force()
+        else:
+            self._profile_window = profile_gui.ProfileManagerWindow(self)
+
+    def refresh_creator_profiles_ui(
+        self,
+        *,
+        apply_slug: str | None = None,
+        apply_active: bool = False,
+    ) -> None:
+        ws = self._workspace_dir()
+        saved = profiles.list_profiles(ws)
+        active_slug = apply_slug if apply_slug is not None else profiles.get_active_profile_slug(ws)
+        self._profile_slug_by_label = {DEFAULT_PROFILE_LABEL: ""}
+        labels = [DEFAULT_PROFILE_LABEL]
+        chosen_label = DEFAULT_PROFILE_LABEL
+
+        for prof in saved:
+            lbl = f"{prof['name']} ({prof['slug']})"
+            self._profile_slug_by_label[lbl] = prof["slug"]
+            labels.append(lbl)
+            if prof["slug"] == active_slug:
+                chosen_label = lbl
+
+        if hasattr(self, "_profile_menu"):
+            self._profile_menu.configure(values=labels)
+        self.profile_label_var.set(chosen_label)
+        self._active_profile_slug = self._profile_slug_by_label.get(chosen_label, "")
+
+        if (apply_slug or apply_active) and self._active_profile_slug:
+            self._apply_creator_profile_to_vars(self._active_profile_slug, persist_active=False)
+
+    def _on_profile_dropdown_change(self, selected_label: str) -> None:
+        slug = self._profile_slug_by_label.get(selected_label, "")
+        self._active_profile_slug = slug
+        profiles.set_active_profile_slug(self._workspace_dir(), slug)
+        if slug:
+            self._apply_creator_profile_to_vars(slug, persist_active=False)
+            self._append_log(f"[gui] Switched Creator Profile -> {selected_label}\n")
+        else:
+            self._append_log("[gui] Switched Creator Profile -> Default (config.json)\n")
+        if self._preview_window is not None and self._preview_window.winfo_exists():
+            self._preview_window._load_active_image()
+
+    def _apply_creator_profile_to_vars(self, slug: str, *, persist_active: bool = True) -> None:
+        ws = self._workspace_dir()
+        prof = profiles.get_profile(ws, slug)
+        if prof is None:
+            return
+        if persist_active:
+            profiles.set_active_profile_slug(ws, prof["slug"])
+        self._active_profile_slug = prof["slug"]
+        if prof.get("layout") in LAYOUT_OPTIONS:
+            self.layout_var.set(prof["layout"])
+        if prof.get("split_preset") in SPLIT_PRESET_OPTIONS:
+            self.split_preset_var.set(prof["split_preset"])
+        if prof.get("lang") in LANGUAGE_OPTIONS:
+            self.lang_var.set(prof["lang"])
+        if prof.get("mode") in MODE_OPTIONS:
+            self.mode_var.set(prof["mode"])
+        aud = prof.get("audio", {})
+        if "normalize" in aud:
+            self.normalize_audio_var.set(bool(aud["normalize"]))
+        if "cut_silences" in aud:
+            self.cut_silences_var.set(bool(aud["cut_silences"]))
+        if self._preview_window is not None and self._preview_window.winfo_exists():
+            self._preview_window._load_active_image()
+
     def _open_clip_review(self, *, continue_pipeline: bool = False) -> None:
         ws = self._workspace_dir()
         queued = self.get_queued_sources()
@@ -5934,6 +6166,8 @@ class AutoClipperApp(ctk.CTk):
             cmd.extend(["--workspace-dir", str(workspace_override)])
         if stem_prefix_override:
             cmd.extend(["--stem-prefix", stem_prefix_override])
+        if self._active_profile_slug:
+            cmd.extend(["--profile", self._active_profile_slug])
 
         cmd.extend(["--lang", self.lang_var.get()])
         cmd.extend(["--mode", self.mode_var.get()])
@@ -6216,15 +6450,23 @@ class AutoClipperApp(ctk.CTk):
         ws = self._workspace_dir()
         preview_png = ws / "split_preview.png"
         source_png = ws / "split_preview_source.png"
+        safe_zone_png = ws / "split_preview_safezone.png"
         if not preview_png.exists():
             self._append_log(f"[gui] warning: expected preview not found at {preview_png}\n")
             return
         if self._preview_window is not None and self._preview_window.winfo_exists():
-            self._preview_window.refresh_images(preview_png, source_png)
+            self._preview_window.refresh_images(preview_png, source_png, safe_zone_path=safe_zone_png)
             self._preview_window.lift()
             self._preview_window.focus_force()
         else:
-            self._preview_window = SplitPreviewWindow(self, preview_png, source_png)
+            self._preview_window = SplitPreviewWindow(
+                self,
+                preview_png,
+                source_png,
+                safe_zone_path=safe_zone_png,
+                cfg_provider=self._effective_config,
+                layout_provider=self.layout_var.get,
+            )
 
     def _on_close(self) -> None:
         if self._review_window is not None and self._review_window.winfo_exists():
@@ -6233,6 +6475,8 @@ class AutoClipperApp(ctk.CTk):
             self._llm_window.destroy()
         if self._publish_window is not None and self._publish_window.winfo_exists():
             self._publish_window.destroy()
+        if self._profile_window is not None and self._profile_window.winfo_exists():
+            self._profile_window.destroy()
         if self._proc is not None:
             self._stop_process()
         self.destroy()

@@ -268,10 +268,13 @@ def _draw_grid(img, boxes):
 
 # ----------------------------------------------------------------------------- static split calibration preview
 def preview_split(source: Path, workspace: Path, cfg: dict, preset: str | None = None,
-                  timestamp: float | None = None) -> Path:
-    """workspace/split_preview.png        -> the static split layout rendered from one source frame.
-       workspace/split_preview_source.png -> that source frame with a labeled 0.0-1.0 grid (line every 0.1)
-                                             and the webcam box (red) / gameplay box (green)."""
+                  timestamp: float | None = None, safe_zone: bool = False) -> Path:
+    """workspace/split_preview.png          -> the static split layout rendered from one source frame.
+       workspace/split_preview_safezone.png -> same 9:16 frame with TikTok/Reels/Shorts Safe-Zone & Hook/Sub guides.
+       workspace/split_preview_source.png   -> that source frame with a labeled 0.0-1.0 grid (line every 0.1)
+                                               and the webcam box (red) / gameplay box (green)."""
+    import profiles
+
     _require_tools()
     _require_cv()
     source, workspace = Path(source).resolve(), Path(workspace).resolve()
@@ -284,6 +287,12 @@ def preview_split(source: Path, workspace: Path, cfg: dict, preset: str | None =
     out = workspace / "split_preview.png"
     _run([*FFMPEG, "-ss", f"{t:.3f}", "-i", str(source), "-filter_complex", _graph_split(cfg, preset),
           "-map", "[vbase]", "-frames:v", "1", "-update", "1", str(out)])
+
+    safe_out = workspace / "split_preview_safezone.png"
+    prev_img = cv2.imread(str(out))
+    if prev_img is not None:
+        sz_img = profiles.draw_safe_zone_overlay(prev_img, cfg, layout="split", show_guides=True)
+        cv2.imwrite(str(safe_out), sz_img)
 
     cam, game = resolve_split_boxes(cfg, preset)
     frame_png = workspace / "_preview_frame.png"
@@ -298,8 +307,11 @@ def preview_split(source: Path, workspace: Path, cfg: dict, preset: str | None =
     name = preset or cfg["reframe"]["split"]["preset"]
     src_out = workspace / "split_preview_source.png"
     cv2.imwrite(str(src_out), _draw_grid(img, [("GAME", game, (0, 200, 0)), (f"CAM {name}", cam, (0, 0, 255))]))
-    print(f"[reframe] preview at {t:.1f}s -> {out}\n[reframe] grid + crop boxes drawn on source -> {src_out}")
-    return out
+    print(f"[reframe] preview at {t:.1f}s -> {out}")
+    if safe_out.exists():
+        print(f"[reframe] social safe-zone overlay -> {safe_out}")
+    print(f"[reframe] grid + crop boxes drawn on source -> {src_out}")
+    return safe_out if (safe_zone and safe_out.exists()) else out
 
 
 # ----------------------------------------------------------------------------- smart_face: geometry
@@ -911,11 +923,13 @@ def _preview_column(frame, faces, shot: Shot, result, t: float, col_w: int, scfg
 
 
 def preview_smart_split(source: Path, workspace: Path, cfg: dict, preset: str | None = None,
-                        window: tuple[float, float] | None = None, at: float | None = None) -> Path:
-    """Contact sheet workspace/split_preview.png: for 3 timestamps (20/50/80% of `window`, default the whole
-    video; or the single timestamp `at`) one column showing the annotated source frame (detected faces with their
-    vote, chosen crop windows), the shot classification, and the final 1080x1920 result. Each timestamp is
-    classified from a ~1 s burst of frames, using exactly the same code as the real render."""
+                        window: tuple[float, float] | None = None, at: float | None = None,
+                        safe_zone: bool = False) -> Path:
+    """Contact sheet workspace/split_preview.png (+ workspace/split_preview_safezone.png with Social UI Safe-Zone
+    & Hook/Subtitle guides): for 3 timestamps (20/50/80% of `window`, default the whole video; or the single
+    timestamp `at`) one column showing the annotated source frame, shot classification, and final 1080x1920 result."""
+    import profiles
+
     _require_tools()
     _require_cv()
     source, workspace = Path(source).resolve(), Path(workspace).resolve()
@@ -934,6 +948,7 @@ def preview_smart_split(source: Path, workspace: Path, cfg: dict, preset: str | 
     top_h, bottom_h = layout_zones(cfg)
     detector = _make_detector(scfg)
     columns = []
+    columns_sz = []
     try:
         with tempfile.TemporaryDirectory() as td:
             for n, t in enumerate(stamps):
@@ -948,6 +963,8 @@ def preview_smart_split(source: Path, workspace: Path, cfg: dict, preset: str | 
                     shot.xs = track_fullscreen(shot, geom, info.fps, scfg)
                 result = SplitComposer([shot], geom, cfg)(0, frames[0])
                 columns.append(_preview_column(frames[0], samples[0][1], shot, result, t, 560, scfg, geom))
+                sz_result = profiles.draw_safe_zone_overlay(result, cfg, layout="smart_split", show_guides=True)
+                columns_sz.append(_preview_column(frames[0], samples[0][1], shot, sz_result, t, 560, scfg, geom))
                 print(f"[reframe] @ {_hms(t)} -> {shot.mode}"
                       + (f" corner={shot.corner}" if shot.corner else "")
                       + f"  ({len(shot.votes)}/{len(samples)} frames with a usable face)")
@@ -955,9 +972,12 @@ def preview_smart_split(source: Path, workspace: Path, cfg: dict, preset: str | 
         detector.close()
 
     out = workspace / "split_preview.png"
+    safe_out = workspace / "split_preview_safezone.png"
     cv2.imwrite(str(out), np.hstack(columns))
+    cv2.imwrite(str(safe_out), np.hstack(columns_sz))
     print(f"[reframe] smart_split contact sheet -> {out}")
-    return out
+    print(f"[reframe] social safe-zone contact sheet -> {safe_out}")
+    return safe_out if safe_zone else out
 
 
 # ----------------------------------------------------------------------------- encoding passes

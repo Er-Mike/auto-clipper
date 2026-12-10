@@ -10,6 +10,7 @@ from pathlib import Path
 
 import audio_master
 import llm_client
+import profiles
 from clip_finder import (
     clip_bounds,
     compose_tiktok_caption,
@@ -96,18 +97,117 @@ def group_words(words: list[dict], scfg: dict) -> list[list[dict]]:
 
 
 # ----------------------------------------------------------------------------- .ass generation
+_HOOK_STOPWORDS = frozenset({
+    "THE", "AND", "FOR", "THAT", "THIS", "WITH", "FROM", "HAVE", "WHAT", "WHEN",
+    "WHERE", "THEY", "THEM", "THEIR", "JUST", "INTO", "ABOUT", "YOUR", "YOU",
+    "WAS", "WERE", "ARE", "NOT", "BUT", "ALL", "CAN", "HER", "HIS", "SHE",
+    "CHE", "CON", "PER", "UNA", "UNO", "DEL", "DELLA", "NON", "SONO", "QUESTO",
+})
+
+
 def _placement(layout: str, cfg: dict) -> tuple[int, int]:
     """(ASS alignment, MarginV). Split: top-anchored just below the webcam/gameplay seam, so the streamer's face
     and the gameplay HUD in the lower half are not hidden by a bottom caption. Others: lower-middle safe zone
     above the TikTok/Reels bottom UI."""
-    scfg = cfg["subtitles"]
-    if layout == "split":
-        top_h, _ = layout_zones(cfg)
-        return 8, top_h + int(scfg.get("split_offset_below_seam", 90))
-    return 2, int(scfg.get("margin_v_default", 560))
+    alignment, margin_v, _ = profiles.subtitle_geometry(layout, cfg)
+    return alignment, margin_v
 
 
-def build_ass(chunks: list[list[dict]], duration: float, layout: str, cfg: dict) -> str:
+def _resolve_hook_banner_text(clip: dict | None, hcfg: dict) -> str:
+    """Resolve and clean the opening hook banner copy according to hook_banner.source."""
+    src = hcfg.get("source", "auto")
+    raw = ""
+    if src == "custom":
+        raw = str(hcfg.get("custom_text") or "").strip()
+    if not raw and clip:
+        if src == "cover":
+            candidates = (clip.get("cover"), clip.get("hook"), clip.get("post_title"), str(clip.get("title", "")).replace("_", " "))
+        elif src == "hook":
+            candidates = (clip.get("hook"), clip.get("cover"), clip.get("post_title"), str(clip.get("title", "")).replace("_", " "))
+        elif src == "post_title":
+            candidates = (clip.get("post_title"), clip.get("hook"), clip.get("cover"), str(clip.get("title", "")).replace("_", " "))
+        else:
+            candidates = (clip.get("cover"), clip.get("hook"), clip.get("post_title"), str(clip.get("title", "")).replace("_", " "))
+        for cand in candidates:
+            s = " ".join(str(cand or "").split()).strip()
+            if s:
+                raw = s
+                break
+    return _clean(raw, bool(hcfg.get("uppercase", True)))
+
+
+def _wrap_hook_lines(text: str, max_chars: int, max_lines: int) -> list[str]:
+    words = text.split()
+    if not words:
+        return []
+    lines: list[str] = []
+    cur: list[str] = []
+    for w in words:
+        trial = " ".join([*cur, w])
+        if cur and len(trial) > max_chars:
+            lines.append(" ".join(cur))
+            cur = [w]
+            if len(lines) >= max_lines:
+                break
+        else:
+            cur.append(w)
+    if cur and len(lines) < max_lines:
+        lines.append(" ".join(cur))
+    if not lines:
+        lines = [text[:max_chars]]
+    # Hard-trim last line if a single long token exceeded max_chars
+    if len(lines[-1]) > max_chars + 4:
+        lines[-1] = lines[-1][: max(4, max_chars - 1)].rstrip() + "…"
+    return lines[:max_lines]
+
+
+def _format_hook_banner_ass(text: str, hcfg: dict) -> str:
+    """Wrap hook banner text, highlight one punchy accent word, and add smooth ASS pop/fade tags."""
+    lines = _wrap_hook_lines(text, int(hcfg["max_chars_per_line"]), int(hcfg["max_lines"]))
+    if not lines:
+        return ""
+    base = _color(hcfg["text_color"], "hook_banner.text_color")
+    accent = _color(hcfg["accent_color"], "hook_banner.accent_color")
+
+    # Pick one high-impact power word across all wrapped lines
+    tokens: list[tuple[int, int, str]] = []
+    for li, ln in enumerate(lines):
+        for wi, w in enumerate(ln.split()):
+            tokens.append((li, wi, w))
+    best_pos: tuple[int, int] | None = None
+    if accent != base and len(tokens) >= 2:
+        best_score = -1.0
+        for idx, (li, wi, w) in enumerate(tokens):
+            plain = re.sub(r"[^A-Za-zÀ-ÿ0-9]", "", w).upper()
+            if not plain:
+                continue
+            score = len(plain) * 1.0
+            if plain in _HOOK_STOPWORDS or len(plain) <= 2:
+                score *= 0.2
+            if w.endswith(("!", "?", "?!")) or any(ch.isdigit() for ch in plain):
+                score += 4.5
+            if idx == len(tokens) - 1:
+                score += 1.2
+            if score > best_score:
+                best_score = score
+                best_pos = (li, wi)
+
+    rendered_lines: list[str] = []
+    for li, ln in enumerate(lines):
+        parts = []
+        for wi, w in enumerate(ln.split()):
+            if best_pos == (li, wi):
+                parts.append(f"{{\\c&H{accent}&}}{w}{{\\c&H{base}&}}")
+            else:
+                parts.append(w)
+        rendered_lines.append(" ".join(parts))
+
+    anim = r"{\fad(160,260)\fscx92\fscy92\t(0,140,\fscx100\fscy100)}"
+    return anim + r"\N".join(rendered_lines)
+
+
+def build_ass(chunks: list[list[dict]], duration: float, layout: str, cfg: dict,
+              clip: dict | None = None) -> str:
     scfg = cfg["subtitles"]
     out_w, out_h = cfg["reframe"]["output_width"], cfg["reframe"]["output_height"]
     base = _color(scfg.get("text_color", "FFFFFF"), "text_color")
@@ -115,6 +215,41 @@ def build_ass(chunks: list[list[dict]], duration: float, layout: str, cfg: dict)
     outline_c = _color(scfg.get("outline_color", "000000"), "outline_color")
     alignment, margin_v = _placement(layout, cfg)
     bold = -1 if scfg.get("bold", True) else 0
+
+    styles = [
+        f"Style: Default,{scfg.get('font', 'DejaVu Sans')},{int(scfg.get('font_size', 84))},"
+        f"&H00{base},&H00{base},&H00{outline_c},&H80000000,{bold},0,0,0,100,100,0,0,1,"
+        f"{scfg.get('outline', 7)},{scfg.get('shadow', 3)},{alignment},60,60,{margin_v},1"
+    ]
+
+    # Optional Layer 1: Opening Visual Hook Banner (first ~3s, BorderStyle=3 translucent pill box)
+    hcfg = profiles.hook_banner_cfg(cfg)
+    hook_text = _resolve_hook_banner_text(clip, hcfg) if hcfg["enabled"] else ""
+    hook_ass_text = _format_hook_banner_ass(hook_text, hcfg) if hook_text and duration > 0.2 else ""
+    if hook_ass_text:
+        h_align, h_margin_v, _ = profiles.hook_banner_geometry(layout, cfg)
+        h_text_c = _color(hcfg["text_color"], "hook_banner.text_color")
+        h_box_c = _color(hcfg["box_color"], "hook_banner.box_color")
+        h_box_a = profiles.validate_hex2(hcfg["box_alpha"], "38")
+        styles.append(
+            f"Style: HookBanner,{hcfg['font']},{int(hcfg['font_size'])},"
+            f"&H00{h_text_c},&H00{h_text_c},&H{h_box_a}{h_box_c},&H88000000,-1,0,0,0,100,100,0,0,3,"
+            f"16,4,{h_align},80,80,{h_margin_v},1"
+        )
+
+    # Optional Layer 2: Discreet Channel Watermark (disabled when branding.watermark == "")
+    bcfg = profiles.branding_cfg(cfg)
+    wm_text = _clean(bcfg["watermark"], upper=False) if bcfg["watermark"] else ""
+    if wm_text and duration > 0.1:
+        w_align, w_ml, w_mr, w_mv, _ = profiles.watermark_geometry(cfg)
+        w_alpha = profiles.validate_hex2(bcfg["watermark_alpha"], "90")
+        w_out_alpha = f"{min(255, int(w_alpha, 16) + 0x20):02X}"
+        wm_font = scfg.get("font", "Montserrat ExtraBold")
+        styles.append(
+            f"Style: Watermark,{wm_font},{int(bcfg['watermark_font_size'])},"
+            f"&H{w_alpha}FFFFFF,&H{w_alpha}FFFFFF,&H{w_out_alpha}000000,&H00000000,-1,0,0,0,100,100,0,0,1,"
+            f"2,1,{w_align},{w_ml},{w_mr},{w_mv},1"
+        )
 
     header = (
         "[Script Info]\n"
@@ -125,10 +260,8 @@ def build_ass(chunks: list[list[dict]], duration: float, layout: str, cfg: dict)
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, "
         "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
         "MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: Default,{scfg.get('font', 'DejaVu Sans')},{int(scfg.get('font_size', 84))},"
-        f"&H00{base},&H00{base},&H00{outline_c},&H80000000,{bold},0,0,0,100,100,0,0,1,"
-        f"{scfg.get('outline', 7)},{scfg.get('shadow', 3)},{alignment},60,60,{margin_v},1\n\n"
-        "[Events]\n"
+        + "\n".join(styles)
+        + "\n\n[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
 
@@ -145,26 +278,49 @@ def build_ass(chunks: list[list[dict]], duration: float, layout: str, cfg: dict)
             parts = [f"{{\\c&H{hl}&}}{t}{{\\c&H{base}&}}" if j == i else t for j, t in enumerate(texts)]
             pop = r"{\fscx88\fscy88\t(0,90,\fscx100\fscy100)}" if i == 0 else ""  # quick pop-in per chunk
             lines.append(f"Dialogue: 0,{ass_time(start)},{ass_time(end)},Default,,0,0,0,,{pop}{' '.join(parts)}")
+
+    if hook_ass_text:
+        banner_end = min(float(hcfg["duration_seconds"]), max(0.6, duration - 0.05))
+        if banner_end > 0.15:
+            lines.append(
+                f"Dialogue: 1,{ass_time(0.0)},{ass_time(banner_end)},HookBanner,,0,0,0,,{hook_ass_text}"
+            )
+
+    if wm_text and duration > 0.1:
+        lines.append(
+            f"Dialogue: 2,{ass_time(0.0)},{ass_time(duration)},Watermark,,0,0,0,,{wm_text}"
+        )
+
     return header + "\n".join(lines) + ("\n" if lines else "")
 
 
 def write_ass(path: Path, words: list[dict], starts: list[float], t0: float, t1: float,
-              layout: str, cfg: dict, timeline: audio_master.TimelineMap | None = None) -> int:
+              layout: str, cfg: dict, timeline: audio_master.TimelineMap | None = None,
+              clip: dict | None = None) -> int:
     """Write the subtitle file for one clip window; returns the number of words it contains."""
     scfg = cfg["subtitles"]
     clip_ws = clip_words(words, starts, t0, t1, bool(scfg.get("uppercase", True)), timeline=timeline)
     out_dur = timeline.output_duration if (timeline is not None and timeline.is_cut) else (t1 - t0)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(build_ass(group_words(clip_ws, scfg), out_dur, layout, cfg), encoding="utf-8")
+    path.write_text(build_ass(group_words(clip_ws, scfg), out_dur, layout, cfg, clip=clip), encoding="utf-8")
     return len(clip_ws)
 
 
 # ----------------------------------------------------------------------------- post copy sidecars
-def write_post_files(output: Path, stem: str, clip: dict) -> tuple[Path, Path]:
+def write_post_files(output: Path, stem: str, clip: dict, cfg: dict | None = None) -> tuple[Path, Path]:
     """Write human-readable <stem>.txt and structured <stem>.post.json (title, description, hashtags)."""
     post_title = str(clip.get("post_title") or clip.get("hook") or clip["title"]).strip()
     description = str(clip.get("description") or "").strip()
-    hashtags = normalize_hashtags(clip.get("hashtags"), max_tags=12)
+    raw_tags = clip.get("hashtags") or []
+    if cfg is not None:
+        bcfg = profiles.branding_cfg(cfg)
+        extra_tags = bcfg.get("extra_hashtags") or []
+        if extra_tags:
+            raw_tags = [*raw_tags, *extra_tags] if isinstance(raw_tags, (list, tuple)) else [raw_tags, *extra_tags]
+        footer = bcfg.get("caption_footer") or ""
+        if footer and footer.lower() not in description.lower():
+            description = f"{description}\n{footer}" if description else footer
+    hashtags = normalize_hashtags(raw_tags, max_tags=12)
     caption = compose_tiktok_caption({"post_title": post_title, "description": description, "hashtags": hashtags})
 
     txt_lines = [f"Title: {post_title}"]
@@ -262,7 +418,7 @@ def render_all(workspace: Path, output: Path, cfg: dict, layout: str, split_pres
         try:
             timeline = audio_master.plan_clip_timeline(source, t0, t1, cfg, words=words)
             ass = subs_dir / f"{stem}.ass"
-            n_words = write_ass(ass, words, starts, t0, t1, layout, cfg, timeline=timeline)
+            n_words = write_ass(ass, words, starts, t0, t1, layout, cfg, timeline=timeline, clip=clip)
             if n_words == 0:
                 print("[render] warning: no words fall inside this clip, rendering without visible subtitles")
             out = output / f"{stem}.mp4"
@@ -274,7 +430,7 @@ def render_all(workspace: Path, output: Path, cfg: dict, layout: str, split_pres
                                    split_preset=split_preset, mp4_path=out)
                 except (RuntimeError, OSError, ValueError) as exc:
                     print(f"[cover] warning: could not generate cover for {stem} ({exc})")
-            write_post_files(output, stem, clip)
+            write_post_files(output, stem, clip, cfg=cfg)
             done.append(out)
         except (RuntimeError, OSError, ValueError) as exc:
             print(f"[render] FAILED {stem}: {exc}")
@@ -344,7 +500,7 @@ def render_post_copy(workspace: Path, output: Path, cfg: dict, only: set[int] | 
             alt = sorted(output.glob(pat))
             if alt:
                 stem = alt[0].stem
-        _, json_path = write_post_files(output, stem, clip)
+        _, json_path = write_post_files(output, stem, clip, cfg=cfg)
         print(f"\n[render] {stem}")
         print(f"         Title: {clip['post_title']}")
         print(f"         Desc:  {clip['description']}")

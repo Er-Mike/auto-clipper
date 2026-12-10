@@ -14,6 +14,7 @@ import clip_finder
 import downloader
 import instagram_pub
 import llm_client
+import profiles
 import publisher
 import renderer
 import scheduler
@@ -51,6 +52,18 @@ def parse_only(text: str | None) -> set[int] | None:
     return picked
 
 
+class _TrackExplicitAction(argparse.Action):
+    """Store argument value and record that the user explicitly supplied this flag on the CLI."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        explicit = getattr(namespace, "_explicit_args", None)
+        if explicit is None:
+            explicit = set()
+            setattr(namespace, "_explicit_args", explicit)
+        explicit.add(self.dest)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Turn Twitch/YouTube videos into 1080x1920 subtitled clips.")
     p.add_argument(
@@ -65,8 +78,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="Text file containing one URL or local video path per line (blank lines and # comments ignored)",
     )
-    p.add_argument("--lang", default="en", help="Transcription language (default: en)")
-    p.add_argument("--mode", choices=clip_finder.MODES, default="auto",
+    p.add_argument("--lang", default="en", action=_TrackExplicitAction, help="Transcription language (default: en)")
+    p.add_argument("--mode", choices=clip_finder.MODES, default="auto", action=_TrackExplicitAction,
                    help="Clip selection: auto = local audio+text highlight detector, no LLM needed (default); "
                         "hybrid = auto + active Cloud/Local LLM polishes titles/hooks/copy; "
                         "llm = active Cloud/Local LLM (Gemini/Groq/OpenAI-compat/Ollama) picks clips with auto fallback; "
@@ -90,7 +103,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-score", type=float, default=None,
                    help="Minimum 1-10 quality score required in --count-mode auto "
                         "(default: clips.auto_min_score in config.json; ignored in fixed mode)")
-    p.add_argument("--layout", choices=LAYOUTS, default="smart_face",
+    p.add_argument("--layout", choices=LAYOUTS, default="smart_face", action=_TrackExplicitAction,
                    help="Reframing layout (smart_split = scene-aware split-screen for streams / reaction videos)")
     p.add_argument("--step", choices=(*STEPS, "cover", "copy", "publish", "all"), default="all",
                    help="Run one step only (default: all; 'cover' regenerates covers; "
@@ -102,11 +115,23 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Optional override workspace directory (used e.g. when rendering a specific reviewed batch slot)")
     p.add_argument("--stem-prefix", metavar="PREFIX", default="",
                    help="Optional filename stem prefix for single-workspace render/cover/copy")
-    p.add_argument("--split-preset", help="Webcam preset for split / smart_split (see config.json); "
-                                          "for smart_split it only hints which corner to look at first")
+    p.add_argument("--split-preset", action=_TrackExplicitAction,
+                   help="Webcam preset for split / smart_split (see config.json); "
+                        "for smart_split it only hints which corner to look at first")
     p.add_argument("--preview-split", action="store_true",
-                   help="Write workspace/split_preview.png (+ split_preview_source.png with a 0.0-1.0 grid for "
-                        "--layout split; a 3-timestamp contact sheet for --layout smart_split) and exit")
+                   help="Write workspace/split_preview.png + split_preview_safezone.png (+ split_preview_source.png "
+                        "with a 0.0-1.0 grid for --layout split; a 3-timestamp contact sheet for --layout smart_split) and exit")
+    p.add_argument("--safe-zone", action="store_true",
+                   help="With --preview-split, highlight/return the TikTok/Reels/Shorts Safe-Zone & Hook/Subtitle overlay preview")
+    p.add_argument("--profile", metavar="SLUG", default=None,
+                   help="Apply a saved Creator / Channel Profile from workspace/creator_profiles.json in-memory "
+                        "(overrides layout/preset/lang/mode defaults, subtitles, hook banner, watermark, hashtags, and audio)")
+    p.add_argument("--list-profiles", action="store_true",
+                   help="List all saved Creator / Channel Profiles in workspace/creator_profiles.json and exit")
+    p.add_argument("--no-hook-banner", action="store_true",
+                   help="Disable the opening visual hook banner during render for this run")
+    p.add_argument("--watermark", metavar="TEXT", default=None,
+                   help="Override discreet channel watermark text for this run (e.g. '@handle', or '' to disable)")
     p.add_argument("--preview-at", help="Timestamp for --preview-split (HH:MM:SS or seconds; default: middle "
                                         "for split, 3 timestamps inside the selected clip for smart_split)")
     p.add_argument("--only", help="Render/publish only these clip numbers, e.g. 2 or 1,3 or 2-4 "
@@ -306,6 +331,52 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     output = out_raw if out_raw.is_absolute() else (ROOT / out_raw)
     workspace.mkdir(parents=True, exist_ok=True)
     source = workspace / "source.mp4"
+
+    if args.list_profiles:
+        saved_profs = profiles.list_profiles(root_workspace)
+        active_slug = profiles.get_active_profile_slug(root_workspace)
+        if not saved_profs:
+            print(f"[profiles] no creator profiles saved in {profiles.profiles_path(root_workspace)}")
+        else:
+            print(f"[profiles] {len(saved_profs)} saved creator profile(s):")
+            for pr in saved_profs:
+                mark = "*" if pr["slug"] == active_slug else " "
+                wm = pr.get("branding", {}).get("watermark") or "(none)"
+                hk = "on" if pr.get("hook_banner", {}).get("enabled", True) else "off"
+                print(
+                    f"  {mark} {pr['slug']:<20} {pr['name']:<24} "
+                    f"layout={pr['layout']} preset={pr['split_preset']} lang={pr['lang']} hook={hk} wm={wm}"
+                )
+        return 0
+
+    # Apply Creator / Channel Profile overlay strictly in-memory (never mutates config.json or credentials)
+    explicit_args: set[str] = set(getattr(args, "_explicit_args", set()))
+    if args.profile:
+        prof = profiles.get_profile(root_workspace, args.profile)
+        if prof is None:
+            avail = ", ".join(p["slug"] for p in profiles.list_profiles(root_workspace)) or "none"
+            parser.error(f"unknown --profile {args.profile!r} (available: {avail})")
+        cfg = profiles.apply_profile_to_config(cfg, prof)
+        if "layout" not in explicit_args:
+            args.layout = prof["layout"]
+        if "split_preset" not in explicit_args and prof.get("split_preset"):
+            args.split_preset = prof["split_preset"]
+        if "lang" not in explicit_args and prof.get("lang"):
+            args.lang = prof["lang"]
+        if "mode" not in explicit_args and prof.get("mode"):
+            args.mode = prof["mode"]
+        print(
+            f"[profiles] applied profile '{prof['name']}' ({prof['slug']}): "
+            f"layout={args.layout}, preset={args.split_preset or cfg['reframe']['split']['preset']}, "
+            f"hook={'on' if cfg.get('hook_banner', {}).get('enabled', True) else 'off'}, "
+            f"watermark={cfg.get('branding', {}).get('watermark') or 'off'}"
+        )
+
+    # Apply CLI hook banner & watermark overrides in-memory only
+    if args.no_hook_banner:
+        cfg.setdefault("hook_banner", {})["enabled"] = False
+    if args.watermark is not None:
+        cfg.setdefault("branding", {})["watermark"] = args.watermark.strip()
 
     # Apply CLI audio mastering overrides in-memory only (never mutates config.json)
     if args.no_loudnorm:
@@ -507,9 +578,9 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         at = clip_finder.parse_hms(args.preview_at) if args.preview_at else None
         if args.layout == "smart_split":
             window = None if at is not None else preview_window(args, preview_ws, cfg)
-            preview_smart_split(preview_src, workspace, cfg, args.split_preset, window, at)
+            preview_smart_split(preview_src, workspace, cfg, args.split_preset, window, at, safe_zone=args.safe_zone)
         else:
-            preview_split(preview_src, workspace, cfg, args.split_preset, at)
+            preview_split(preview_src, workspace, cfg, args.split_preset, at, safe_zone=args.safe_zone)
         return 0
 
     if args.stop_after_find and args.step == "all":

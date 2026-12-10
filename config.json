@@ -89,6 +89,31 @@
     "margin_v_default": 560,
     "split_offset_below_seam": 90
   },
+  "hook_banner": {
+    "_note": "Opening visual hook banner burned into the first few seconds via ASS Layer 1 (colors in BGR hex).",
+    "enabled": true,
+    "duration_seconds": 3.0,
+    "source": "auto",
+    "position": "top_safe",
+    "font": "Montserrat ExtraBold",
+    "font_size": 58,
+    "text_color": "FFFFFF",
+    "accent_color": "00FFFF",
+    "box_color": "181410",
+    "box_alpha": "38",
+    "uppercase": true,
+    "max_chars_per_line": 22,
+    "max_lines": 2
+  },
+  "branding": {
+    "_note": "Optional discreet channel watermark (empty = disabled) and fixed social metadata defaults.",
+    "watermark": "",
+    "watermark_position": "top_left_safe",
+    "watermark_font_size": 34,
+    "watermark_alpha": "90",
+    "extra_hashtags": [],
+    "caption_footer": ""
+  },
   "cover": {
     "_note": "Personalized 1080x1920 clip cover (output/<NN>_<title>.jpg + MP4 attached_pic). Mood palettes adapt automatically to each clip's audio/text energy while keeping text away from faces.",
     "enabled": true,

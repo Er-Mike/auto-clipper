@@ -47,6 +47,7 @@ PROTECTED_FILENAMES = frozenset(
         "publish_queue.json",
         ".publish_queue.lock",
         "llm_keys.json",
+        "creator_profiles.json",
         TICK_LOCK_FILENAME,
         SCHEDULER_LOG_FILENAME,
     }
