@@ -76,6 +76,10 @@ PROTECTED_WORKSPACE_FILES = frozenset(
         tiktok.AUTH_FILENAME,
         tiktok.QUEUE_FILENAME,
         tiktok.QUEUE_LOCK_FILENAME,
+        "youtube_auth.json",
+        "instagram_auth.json",
+        "publish_queue.json",
+        ".publish_queue.lock",
         llm_client.KEYS_FILENAME,
         scheduler.TICK_LOCK_FILENAME,
         scheduler.SCHEDULER_LOG_FILENAME,
@@ -142,6 +146,9 @@ def _protected_workspace_paths(workspace: Path) -> set[Path]:
     return {
         tiktok.auth_path(workspace).resolve(),
         tiktok.queue_path(workspace).resolve(),
+        (workspace / "youtube_auth.json").resolve(),
+        (workspace / "instagram_auth.json").resolve(),
+        (workspace / "publish_queue.json").resolve(),
         (workspace / llm_client.KEYS_FILENAME).resolve(),
         llm_client.keys_path(workspace).resolve(),
     }
@@ -4048,6 +4055,7 @@ class AutoClipperApp(ctk.CTk):
         self._tiktok_window: TikTokManagerWindow | None = None
         self._review_window: ClipReviewWindow | None = None
         self._llm_window: LLMSettingsWindow | None = None
+        self._publish_window = None
         self._copy_feedback_after_id: str | None = None
         self._action_buttons: list[ctk.CTkButton] = []
 
@@ -4929,15 +4937,29 @@ class AutoClipperApp(ctk.CTk):
         pub_btn = ctk.CTkButton(
             card,
             text="▲  Publish to TikTok",
-            width=172,
+            width=164,
             height=34,
             fg_color=BTN_PINK,
             hover_color=BTN_PINK_HOVER,
             font=ctk.CTkFont(size=13, weight="bold"),
             command=lambda: self._start_step("publish"),
         )
-        pub_btn.grid(row=0, column=4, padx=(6, 14), pady=10)
+        pub_btn.grid(row=0, column=4, padx=6, pady=10)
         self._action_buttons.append(pub_btn)
+
+        multi_btn = ctk.CTkButton(
+            card,
+            text="YT / IG Publish",
+            width=126,
+            height=34,
+            fg_color=BTN_SECONDARY,
+            hover_color=BTN_SECONDARY_HOVER,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._open_publish_manager,
+        )
+        multi_btn.grid(row=0, column=5, padx=(0, 14), pady=10)
 
     def _build_actions_and_console(self) -> None:
         container = ctk.CTkFrame(
@@ -5211,6 +5233,18 @@ class AutoClipperApp(ctk.CTk):
                 text=f"  ●  AI: {label}  ",
                 fg_color="#232938",
                 text_color=TEXT_MUTED,
+            )
+
+    def _open_publish_manager(self) -> None:
+        import publish_gui
+
+        if self._publish_window is not None and self._publish_window.winfo_exists():
+            self._publish_window.refresh_state()
+            self._publish_window.lift()
+            self._publish_window.focus_force()
+        else:
+            self._publish_window = publish_gui.PublishManagerWindow(
+                self, config_path=CONFIG_PATH, main_script=MAIN_SCRIPT
             )
 
     def _open_llm_settings(self) -> None:
@@ -5778,6 +5812,8 @@ class AutoClipperApp(ctk.CTk):
             self._review_window._close_immediately()
         if self._llm_window is not None and self._llm_window.winfo_exists():
             self._llm_window.destroy()
+        if self._publish_window is not None and self._publish_window.winfo_exists():
+            self._publish_window.destroy()
         if self._proc is not None:
             self._stop_process()
         self.destroy()

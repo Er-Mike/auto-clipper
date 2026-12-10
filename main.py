@@ -12,11 +12,14 @@ from urllib.parse import parse_qs, urlparse
 
 import clip_finder
 import downloader
+import instagram_pub
 import llm_client
+import publisher
 import renderer
 import scheduler
 import tiktok
 import transcriber
+import youtube_pub
 from reframer import LAYOUTS, preview_smart_split, preview_split, resolve_split_boxes
 
 ROOT = Path(__file__).resolve().parent
@@ -135,6 +138,22 @@ def build_parser() -> argparse.ArgumentParser:
                    help="TikTok privacy level for Direct Post (default: tiktok.privacy_level in config.json)")
     p.add_argument("--dry-run-tiktok", action="store_true",
                    help="Preview the TikTok publish schedule, titles, descriptions and hashtags without uploading")
+    p.add_argument("--platforms", metavar="LIST", default=None,
+                   help="Comma-separated publish platforms: tiktok,youtube,instagram (or 'all')")
+    p.add_argument("--dry-run-publish", action="store_true",
+                   help="Preview multi-platform publish schedule & metadata without uploading")
+    p.add_argument("--publish-status", action="store_true",
+                   help="Show connection and queue status across TikTok, YouTube Shorts, and Instagram Reels, then exit")
+    p.add_argument("--youtube-connect", action="store_true",
+                   help="Authorize a YouTube channel via OAuth 2.0 + PKCE (workspace/youtube_auth.json) and exit")
+    p.add_argument("--youtube-status", action="store_true",
+                   help="Show connected YouTube channel status and exit")
+    p.add_argument("--youtube-disconnect", action="store_true",
+                   help="Disconnect YouTube OAuth tokens (remove workspace/youtube_auth.json) and exit")
+    p.add_argument("--instagram-status", action="store_true",
+                   help="Show configured Instagram Reels account & hosting bridge status and exit")
+    p.add_argument("--instagram-disconnect", action="store_true",
+                   help="Remove stored Instagram & S3/R2 credentials (workspace/instagram_auth.json) and exit")
     p.add_argument("--blocking-publish", action="store_true",
                    help="Keep foreground time.sleep() loop for TikTok scheduled posts instead of non-blocking background queue")
     p.add_argument("--queue-tick", action="store_true",
@@ -368,6 +387,40 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         tiktok.connect_account(root_workspace, cfg)
         return 0
 
+    if args.youtube_disconnect:
+        if not youtube_pub.disconnect_account(root_workspace, cfg):
+            print("[youtube] no connected YouTube account found")
+        return 0
+
+    if args.youtube_status:
+        acc = youtube_pub.get_account_status(root_workspace, cfg, verify_remote=True)
+        if acc is None:
+            print("[youtube] status: not connected (run --youtube-connect to link a channel)")
+        else:
+            print(f"[youtube] status: connected as {acc.label} (channel_id={acc.channel_id or 'unknown'})")
+        return 0
+
+    if args.youtube_connect:
+        youtube_pub.connect_account(root_workspace, cfg)
+        return 0
+
+    if args.instagram_disconnect:
+        if not instagram_pub.disconnect_account(root_workspace):
+            print("[instagram] no stored Instagram credentials found")
+        return 0
+
+    if args.instagram_status:
+        acc = instagram_pub.get_account_status(root_workspace, cfg, verify_remote=False)
+        if acc is None:
+            print("[instagram] status: not configured (set credentials via GUI Multi-Platform Setup)")
+        else:
+            print(f"[instagram] status: configured as {acc.label} (hosting_mode={acc.hosting_mode})")
+        return 0
+
+    if args.publish_status:
+        publisher.print_publish_status(root_workspace, cfg, output=output, verify_remote=False)
+        return 0
+
     if args.install_scheduler:
         scheduler.install_systemd_scheduler(project_root=ROOT, config_path=cfg_path)
         return 0
@@ -390,27 +443,40 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         return 0
 
     if args.queue_clear_failed:
-        removed = scheduler.clear_failed_entries(root_workspace, cfg, output=output)
-        print(f"[scheduler] removed {removed} failed/cancelled entry/entries from {tiktok.QUEUE_FILENAME}")
+        removed_tt = scheduler.clear_failed_entries(root_workspace, cfg, output=output)
+        removed_mp = publisher.clear_failed_entries(root_workspace)
+        print(
+            f"[scheduler] removed {removed_tt} failed/cancelled entry/entries from {tiktok.QUEUE_FILENAME} "
+            f"and {removed_mp} from {publisher.MULTI_QUEUE_FILENAME}"
+        )
         return 0
 
     if args.queue_status:
         scheduler.print_queue_status(root_workspace, cfg, output=output)
+        publisher.print_publish_status(root_workspace, cfg, output=output, verify_remote=False)
         return 0
 
     if args.queue_publish_now:
+        tid = args.queue_publish_now.strip()
+        if tid.startswith(("yt_", "ig_")):
+            mp_res = publisher.run_multi_platform_tick(
+                root_workspace, cfg, output=output, target_id=tid, ignore_schedule_for_target=True
+            )
+            return 1 if any(r.get("status") == "failed" for r in mp_res) else 0
         res = scheduler.run_queue_tick(
             root_workspace,
             cfg,
             output=output,
-            target_id=args.queue_publish_now.strip(),
+            target_id=tid,
             ignore_schedule_for_target=True,
         )
         return 1 if res.status == "failed" else 0
 
     if args.queue_tick:
         res = scheduler.run_queue_tick(root_workspace, cfg, output=output)
-        return 1 if res.status == "failed" else 0
+        mp_res = publisher.run_multi_platform_tick(root_workspace, cfg, output=output)
+        mp_failed = any(r.get("status") == "failed" for r in mp_res)
+        return 1 if (res.status == "failed" or mp_failed) else 0
 
     publish_interval: float | None = None
     if args.publish_every is not None:
@@ -452,16 +518,28 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         steps = STEPS if args.step == "all" else (args.step,)
     only = parse_only(args.only)
 
+    target_platforms = publisher.parse_platforms(args.platforms) if args.platforms else []
+    use_multi_publish = bool(target_platforms or args.dry_run_publish)
+    if args.dry_run_publish and not target_platforms:
+        target_platforms = list(publisher.PLATFORMS)
+
     want_publish = (
         not args.stop_after_find
         and (
             "publish" in steps
             or args.post_tiktok
             or args.dry_run_tiktok
+            or use_multi_publish
             or ("render" in steps and bool(cfg.get("tiktok", {}).get("auto_post_after_render", False)))
         )
     )
-    if want_publish and not args.dry_run_tiktok:
+    need_tiktok_preflight = (
+        want_publish
+        and not args.dry_run_tiktok
+        and not args.dry_run_publish
+        and (not use_multi_publish or "tiktok" in target_platforms)
+    )
+    if need_tiktok_preflight:
         acc = tiktok.preflight_publish(root_workspace, cfg, refresh=True)
         print(f"[tiktok] preflight OK: connected as {acc.label}")
 
@@ -617,6 +695,27 @@ def _execute_publish(
     label_noun: str = "clip(s)",
 ) -> bool:
     """Enqueue clips into persistent background queue (+ immediate tick if due) or block if --blocking-publish."""
+    if args.platforms or args.dry_run_publish:
+        plats = publisher.parse_platforms(args.platforms) if args.platforms else list(publisher.PLATFORMS)
+        summary = publisher.publish_multi_platform(
+            workspace,
+            output,
+            cfg,
+            platforms=plats,
+            interval_minutes=publish_interval,
+            only=only,
+            max_clips=max_clips,
+            force=args.force,
+            dry_run=bool(args.dry_run_publish or args.dry_run_tiktok),
+            lang=args.lang,
+            mp4_paths=mp4_paths,
+            batch_sources=batch_sources,
+            tiktok_mode=args.tiktok_mode,
+            tiktok_privacy=args.tiktok_privacy,
+            blocking=bool(args.blocking_publish),
+        )
+        return not any(info.get("failed", 0) > 0 for info in summary.values())
+
     if args.dry_run_tiktok:
         entries, _ = tiktok.enqueue_clips(
             workspace,

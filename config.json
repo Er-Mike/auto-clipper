@@ -249,5 +249,27 @@
       "foryou",
       "clips"
     ]
+  },
+  "youtube": {
+    "client_id": "",
+    "client_secret": "",
+    "redirect_uri": "http://127.0.0.1:8766/callback/",
+    "privacy_status": "public",
+    "category_id": "24",
+    "made_for_kids": false,
+    "append_shorts_tag": true,
+    "use_native_schedule": true,
+    "publish_interval_minutes": 180
+  },
+  "instagram": {
+    "api_version": "v22.0",
+    "share_to_feed": true,
+    "hosting_mode": "none",
+    "s3_endpoint": "",
+    "s3_region": "auto",
+    "s3_bucket": "",
+    "public_base_url": "",
+    "cleanup_after_publish": true,
+    "publish_interval_minutes": 180
   }
 }
