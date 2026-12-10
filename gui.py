@@ -23,6 +23,7 @@ import customtkinter as ctk
 from PIL import Image
 
 import clip_finder
+import llm_client
 import renderer
 import review_utils
 import scheduler
@@ -43,7 +44,7 @@ SPLIT_PRESET_OPTIONS = [
     "cam_bottom_right_large",
     "custom",
 ]
-MODE_OPTIONS = ["auto", "hybrid", "ollama", "manual"]
+MODE_OPTIONS = ["auto", "hybrid", "llm", "ollama", "manual"]
 COUNT_MODE_LABELS: dict[str, str] = {
     "auto": "Auto (up to max)",
     "fixed": "Fixed (exact)",
@@ -75,6 +76,7 @@ PROTECTED_WORKSPACE_FILES = frozenset(
         tiktok.AUTH_FILENAME,
         tiktok.QUEUE_FILENAME,
         tiktok.QUEUE_LOCK_FILENAME,
+        llm_client.KEYS_FILENAME,
         scheduler.TICK_LOCK_FILENAME,
         scheduler.SCHEDULER_LOG_FILENAME,
     }
@@ -140,6 +142,8 @@ def _protected_workspace_paths(workspace: Path) -> set[Path]:
     return {
         tiktok.auth_path(workspace).resolve(),
         tiktok.queue_path(workspace).resolve(),
+        (workspace / llm_client.KEYS_FILENAME).resolve(),
+        llm_client.keys_path(workspace).resolve(),
     }
 
 
@@ -3503,6 +3507,518 @@ class ClipReviewWindow(ctk.CTkToplevel):
         self.destroy()
 
 
+class LLMSettingsWindow(ctk.CTkToplevel):
+    """Dark-mode Cloud & Local LLM provider configuration dialog (keys stored in workspace/llm_keys.json 0600)."""
+
+    def __init__(self, app: AutoClipperApp) -> None:
+        super().__init__(app, fg_color=BG_ROOT)
+        self._app = app
+        self.title("Auto-Clipper — AI / Cloud LLM Provider Setup")
+        self.geometry("760x760")
+        self.minsize(680, 660)
+        self.transient(app)
+
+        cfg = app._load_config()
+        lcfg = llm_client.llm_cfg(cfg)
+        ocfg = cfg.get("ollama", {})
+
+        self.provider_var = tk.StringVar(value=str(lcfg.get("provider", "auto")))
+        self.gemini_model_var = tk.StringVar(value=str(lcfg.get("gemini_model", "gemini-2.5-flash")))
+        self.groq_model_var = tk.StringVar(value=str(lcfg.get("groq_model", "llama-3.3-70b-versatile")))
+        self.openai_url_var = tk.StringVar(value=str(lcfg.get("openai_base_url", llm_client.DEFAULT_OPENAI_BASE)))
+        self.openai_model_var = tk.StringVar(value=str(lcfg.get("openai_model", "gpt-4o-mini")))
+        self.ollama_url_var = tk.StringVar(value=str(ocfg.get("url", llm_client.DEFAULT_OLLAMA_URL)))
+        self.ollama_model_var = tk.StringVar(value=str(ocfg.get("model", "qwen2.5:7b")))
+
+        self.use_social_var = tk.BooleanVar(value=bool(lcfg.get("use_for_social_copy", True)))
+        self.chunk_mins_var = tk.StringVar(value=str(lcfg.get("chunk_minutes", 20)))
+        self.timeout_var = tk.StringVar(value=str(lcfg.get("timeout_seconds", 60)))
+        self.temp_var = tk.StringVar(value=str(lcfg.get("temperature", 0.3)))
+
+        # API key inputs: empty means keep existing saved key unless explicitly cleared
+        self._key_vars: dict[str, tk.StringVar] = {
+            "gemini": tk.StringVar(value=""),
+            "groq": tk.StringVar(value=""),
+            "openai_compat": tk.StringVar(value=""),
+        }
+        self._key_cleared: set[str] = set()
+        self._key_entries: dict[str, ctk.CTkEntry] = {}
+        self._key_status_labels: dict[str, ctk.CTkLabel] = {}
+        self._key_visible: dict[str, bool] = {"gemini": False, "groq": False, "openai_compat": False}
+
+        self._build_ui()
+        self._refresh_key_badges()
+        self.after(80, self._bring_to_front)
+
+    def _bring_to_front(self) -> None:
+        if self.winfo_exists():
+            self.lift()
+            self.focus_force()
+
+    def _build_ui(self) -> None:
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+
+        # Header
+        hdr = ctk.CTkFrame(
+            self, fg_color=BG_CARD, corner_radius=10, border_width=1, border_color=BORDER_SUBTLE
+        )
+        hdr.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 8))
+        hdr.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            hdr,
+            text="AI / Cloud LLM Provider Settings",
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(size=16, weight="bold"),
+        ).grid(row=0, column=0, sticky="w", padx=14, pady=(10, 2))
+        ctk.CTkLabel(
+            hdr,
+            text=(
+                "API keys are stored securely in workspace/llm_keys.json (0600, gitignored) — never in config.json. "
+                "Environment variables (GEMINI_API_KEY, GROQ_API_KEY, OPENAI_API_KEY, LLM_API_KEY) take precedence."
+            ),
+            text_color=TEXT_MUTED,
+            wraplength=700,
+            justify="left",
+            font=ctk.CTkFont(size=11),
+        ).grid(row=1, column=0, sticky="w", padx=14, pady=(0, 10))
+
+        scroll = ctk.CTkScrollableFrame(self, fg_color="transparent")
+        scroll.grid(row=1, column=0, sticky="nsew", padx=10, pady=0)
+        scroll.grid_columnconfigure(0, weight=1)
+
+        # 1. Active Provider card
+        prov_card = ctk.CTkFrame(
+            scroll, fg_color=BG_CARD, corner_radius=10, border_width=1, border_color=BORDER_SUBTLE
+        )
+        prov_card.grid(row=0, column=0, sticky="ew", padx=4, pady=(2, 8))
+        prov_card.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            prov_card,
+            text="Active Provider:",
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(size=12, weight="bold"),
+        ).grid(row=0, column=0, sticky="w", padx=(14, 10), pady=10)
+        ctk.CTkOptionMenu(
+            prov_card,
+            variable=self.provider_var,
+            values=list(llm_client.PROVIDER_CHOICES),
+            width=190,
+            height=32,
+            fg_color=BG_INPUT,
+            button_color=BTN_SECONDARY,
+            button_hover_color=BTN_SECONDARY_HOVER,
+            dropdown_fg_color=BG_CARD,
+            dropdown_hover_color=BTN_SECONDARY_HOVER,
+            text_color=TEXT_PRIMARY,
+        ).grid(row=0, column=1, sticky="w", pady=10)
+        ctk.CTkLabel(
+            prov_card,
+            text="auto: Gemini → Groq → OpenAI-compat → local Ollama → offline heuristics",
+            text_color=TEXT_DIM,
+            font=ctk.CTkFont(size=11),
+        ).grid(row=1, column=0, columnspan=2, sticky="w", padx=14, pady=(0, 10))
+
+        # 2. Gemini card
+        self._build_cloud_provider_card(
+            scroll,
+            row=1,
+            provider="gemini",
+            title="Google Gemini API",
+            env_hint="Env: GEMINI_API_KEY",
+            model_var=self.gemini_model_var,
+            model_placeholder="gemini-2.5-flash",
+        )
+
+        # 3. Groq card
+        self._build_cloud_provider_card(
+            scroll,
+            row=2,
+            provider="groq",
+            title="Groq Cloud (Fast OpenAI-Compatible)",
+            env_hint="Env: GROQ_API_KEY",
+            model_var=self.groq_model_var,
+            model_placeholder="llama-3.3-70b-versatile",
+        )
+
+        # 4. OpenAI-Compatible card
+        self._build_cloud_provider_card(
+            scroll,
+            row=3,
+            provider="openai_compat",
+            title="OpenAI-Compatible Endpoint (OpenAI, OpenRouter, DeepSeek, Together, LM Studio)",
+            env_hint="Env: OPENAI_API_KEY or LLM_API_KEY",
+            model_var=self.openai_model_var,
+            model_placeholder="gpt-4o-mini",
+            base_url_var=self.openai_url_var,
+        )
+
+        # 5. Ollama + Generation Options card
+        opt_card = ctk.CTkFrame(
+            scroll, fg_color=BG_CARD, corner_radius=10, border_width=1, border_color=BORDER_SUBTLE
+        )
+        opt_card.grid(row=4, column=0, sticky="ew", padx=4, pady=(0, 6))
+        opt_card.grid_columnconfigure(1, weight=1)
+        opt_card.grid_columnconfigure(3, weight=1)
+
+        ctk.CTkLabel(
+            opt_card,
+            text="Local Ollama & Generation Defaults",
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(size=12, weight="bold"),
+        ).grid(row=0, column=0, columnspan=4, sticky="w", padx=14, pady=(10, 6))
+
+        ctk.CTkLabel(opt_card, text="Ollama URL:", text_color=TEXT_MUTED, font=ctk.CTkFont(size=11)).grid(
+            row=1, column=0, sticky="w", padx=(14, 6), pady=4
+        )
+        ctk.CTkEntry(
+            opt_card,
+            textvariable=self.ollama_url_var,
+            height=30,
+            fg_color=BG_INPUT,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+        ).grid(row=1, column=1, sticky="ew", padx=(0, 10), pady=4)
+
+        ctk.CTkLabel(opt_card, text="Ollama Model:", text_color=TEXT_MUTED, font=ctk.CTkFont(size=11)).grid(
+            row=1, column=2, sticky="w", padx=(4, 6), pady=4
+        )
+        ctk.CTkEntry(
+            opt_card,
+            textvariable=self.ollama_model_var,
+            height=30,
+            fg_color=BG_INPUT,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+        ).grid(row=1, column=3, sticky="ew", padx=(0, 14), pady=4)
+
+        tuning = ctk.CTkFrame(opt_card, fg_color="transparent")
+        tuning.grid(row=2, column=0, columnspan=4, sticky="ew", padx=14, pady=(6, 6))
+        ctk.CTkLabel(tuning, text="Chunk min:", text_color=TEXT_MUTED, font=ctk.CTkFont(size=11)).grid(
+            row=0, column=0, padx=(0, 4)
+        )
+        ctk.CTkEntry(
+            tuning, textvariable=self.chunk_mins_var, width=58, height=28, fg_color=BG_INPUT, border_color=BORDER_INPUT
+        ).grid(row=0, column=1, padx=(0, 14))
+        ctk.CTkLabel(tuning, text="Timeout (s):", text_color=TEXT_MUTED, font=ctk.CTkFont(size=11)).grid(
+            row=0, column=2, padx=(0, 4)
+        )
+        ctk.CTkEntry(
+            tuning, textvariable=self.timeout_var, width=58, height=28, fg_color=BG_INPUT, border_color=BORDER_INPUT
+        ).grid(row=0, column=3, padx=(0, 14))
+        ctk.CTkLabel(tuning, text="Temperature:", text_color=TEXT_MUTED, font=ctk.CTkFont(size=11)).grid(
+            row=0, column=4, padx=(0, 4)
+        )
+        ctk.CTkEntry(
+            tuning, textvariable=self.temp_var, width=58, height=28, fg_color=BG_INPUT, border_color=BORDER_INPUT
+        ).grid(row=0, column=5)
+
+        ctk.CTkCheckBox(
+            opt_card,
+            text="Use active LLM to polish TikTok titles, descriptions & hashtags (auto/hybrid/review)",
+            variable=self.use_social_var,
+            checkbox_width=18,
+            checkbox_height=18,
+            border_color=BORDER_INPUT,
+            fg_color=BTN_PRIMARY,
+            hover_color=BTN_PRIMARY_HOVER,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(size=12),
+        ).grid(row=3, column=0, columnspan=4, sticky="w", padx=14, pady=(4, 12))
+
+        # Bottom action bar
+        bottom = ctk.CTkFrame(
+            self, fg_color=BG_CARD, corner_radius=10, border_width=1, border_color=BORDER_SUBTLE
+        )
+        bottom.grid(row=2, column=0, sticky="ew", padx=14, pady=(8, 12))
+        bottom.grid_columnconfigure(0, weight=1)
+
+        self._status_lbl = ctk.CTkLabel(
+            bottom,
+            text="Enter a key and click Test Connection to verify latency & model access.",
+            text_color=TEXT_MUTED,
+            wraplength=390,
+            justify="left",
+            font=ctk.CTkFont(size=11),
+        )
+        self._status_lbl.grid(row=0, column=0, sticky="w", padx=14, pady=10)
+
+        btns = ctk.CTkFrame(bottom, fg_color="transparent")
+        btns.grid(row=0, column=1, sticky="e", padx=14, pady=10)
+
+        self._test_btn = ctk.CTkButton(
+            btns,
+            text="Test Connection",
+            width=128,
+            height=34,
+            fg_color=BTN_TEAL,
+            hover_color=BTN_TEAL_HOVER,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._on_test_connection,
+        )
+        self._test_btn.grid(row=0, column=0, padx=(0, 8))
+
+        ctk.CTkButton(
+            btns,
+            text="Save Settings",
+            width=118,
+            height=34,
+            fg_color=BTN_PRIMARY,
+            hover_color=BTN_PRIMARY_HOVER,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._on_save,
+        ).grid(row=0, column=1, padx=(0, 8))
+
+        ctk.CTkButton(
+            btns,
+            text="Close",
+            width=80,
+            height=34,
+            fg_color=BTN_SECONDARY,
+            hover_color=BTN_SECONDARY_HOVER,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            command=self.destroy,
+        ).grid(row=0, column=2)
+
+    def _build_cloud_provider_card(
+        self,
+        parent: ctk.CTkScrollableFrame,
+        *,
+        row: int,
+        provider: str,
+        title: str,
+        env_hint: str,
+        model_var: tk.StringVar,
+        model_placeholder: str,
+        base_url_var: tk.StringVar | None = None,
+    ) -> None:
+        card = ctk.CTkFrame(
+            parent, fg_color=BG_CARD, corner_radius=10, border_width=1, border_color=BORDER_SUBTLE
+        )
+        card.grid(row=row, column=0, sticky="ew", padx=4, pady=(0, 8))
+        card.grid_columnconfigure(1, weight=1)
+
+        top = ctk.CTkFrame(card, fg_color="transparent")
+        top.grid(row=0, column=0, columnspan=4, sticky="ew", padx=14, pady=(10, 4))
+        top.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            top, text=title, text_color=TEXT_PRIMARY, font=ctk.CTkFont(size=12, weight="bold")
+        ).grid(row=0, column=0, sticky="w")
+        badge = ctk.CTkLabel(
+            top,
+            text="not set",
+            fg_color="#232938",
+            text_color=TEXT_DIM,
+            corner_radius=6,
+            padx=8,
+            pady=2,
+            font=ctk.CTkFont(size=10, weight="bold"),
+        )
+        badge.grid(row=0, column=1, sticky="e")
+        self._key_status_labels[provider] = badge
+
+        cur_row = 1
+        if base_url_var is not None:
+            ctk.CTkLabel(card, text="Base URL:", text_color=TEXT_MUTED, font=ctk.CTkFont(size=11)).grid(
+                row=cur_row, column=0, sticky="w", padx=(14, 8), pady=4
+            )
+            ctk.CTkEntry(
+                card,
+                textvariable=base_url_var,
+                height=30,
+                fg_color=BG_INPUT,
+                border_color=BORDER_INPUT,
+                text_color=TEXT_PRIMARY,
+                placeholder_text="https://api.openai.com/v1",
+            ).grid(row=cur_row, column=1, columnspan=3, sticky="ew", padx=(0, 14), pady=4)
+            cur_row += 1
+
+        ctk.CTkLabel(card, text="Model:", text_color=TEXT_MUTED, font=ctk.CTkFont(size=11)).grid(
+            row=cur_row, column=0, sticky="w", padx=(14, 8), pady=4
+        )
+        ctk.CTkEntry(
+            card,
+            textvariable=model_var,
+            height=30,
+            fg_color=BG_INPUT,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+            placeholder_text=model_placeholder,
+        ).grid(row=cur_row, column=1, columnspan=3, sticky="ew", padx=(0, 14), pady=4)
+        cur_row += 1
+
+        ctk.CTkLabel(card, text="API Key:", text_color=TEXT_MUTED, font=ctk.CTkFont(size=11)).grid(
+            row=cur_row, column=0, sticky="w", padx=(14, 8), pady=(4, 10)
+        )
+        entry = ctk.CTkEntry(
+            card,
+            textvariable=self._key_vars[provider],
+            show="•",
+            height=30,
+            fg_color=BG_INPUT,
+            border_color=BORDER_INPUT,
+            text_color=TEXT_PRIMARY,
+            placeholder_text=f"Paste key to save/replace ({env_hint})",
+        )
+        entry.grid(row=cur_row, column=1, sticky="ew", padx=(0, 6), pady=(4, 10))
+        self._key_entries[provider] = entry
+
+        ctk.CTkButton(
+            card,
+            text="Show",
+            width=58,
+            height=28,
+            fg_color=BTN_SECONDARY,
+            hover_color=BTN_SECONDARY_HOVER,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            font=ctk.CTkFont(size=11),
+            command=lambda p=provider: self._toggle_key_visibility(p),
+        ).grid(row=cur_row, column=2, padx=(0, 4), pady=(4, 10))
+
+        ctk.CTkButton(
+            card,
+            text="Clear",
+            width=58,
+            height=28,
+            fg_color="#3b1820",
+            hover_color=BTN_DANGER_HOVER,
+            border_width=1,
+            border_color="#7f1d1d",
+            text_color="#fca5a5",
+            font=ctk.CTkFont(size=11),
+            command=lambda p=provider: self._mark_clear_key(p),
+        ).grid(row=cur_row, column=3, padx=(0, 14), pady=(4, 10))
+
+    def _toggle_key_visibility(self, provider: str) -> None:
+        self._key_visible[provider] = not self._key_visible[provider]
+        self._key_entries[provider].configure(show="" if self._key_visible[provider] else "•")
+
+    def _mark_clear_key(self, provider: str) -> None:
+        self._key_vars[provider].set("")
+        self._key_cleared.add(provider)
+        self._key_status_labels[provider].configure(
+            text="will clear on Save", fg_color="#78350f", text_color="#fbbf24"
+        )
+
+    def _refresh_key_badges(self) -> None:
+        ws = self._app._workspace_dir()
+        for prov, lbl in self._key_status_labels.items():
+            src = llm_client.key_status(ws, prov)
+            if src == "env":
+                lbl.configure(text="key: env var", fg_color="#064e3b", text_color="#34d399")
+            elif src == "file":
+                lbl.configure(text="key: saved (0600)", fg_color="#1e3a8a", text_color="#60a5fa")
+            else:
+                lbl.configure(text="key: not set", fg_color="#232938", text_color=TEXT_DIM)
+
+    def _draft_cfg(self) -> dict:
+        cfg = copy.deepcopy(self._app._load_config())
+        lcfg = cfg.setdefault("llm", {})
+        lcfg["provider"] = self.provider_var.get().strip() or "auto"
+        lcfg["gemini_model"] = self.gemini_model_var.get().strip() or "gemini-2.5-flash"
+        lcfg["groq_model"] = self.groq_model_var.get().strip() or "llama-3.3-70b-versatile"
+        lcfg["openai_base_url"] = self.openai_url_var.get().strip() or llm_client.DEFAULT_OPENAI_BASE
+        lcfg["openai_model"] = self.openai_model_var.get().strip() or "gpt-4o-mini"
+        lcfg["use_for_social_copy"] = bool(self.use_social_var.get())
+        try:
+            lcfg["chunk_minutes"] = max(3, int(float(self.chunk_mins_var.get().strip())))
+        except ValueError:
+            lcfg["chunk_minutes"] = 20
+        try:
+            lcfg["timeout_seconds"] = max(10, int(float(self.timeout_var.get().strip())))
+        except ValueError:
+            lcfg["timeout_seconds"] = 60
+        try:
+            lcfg["temperature"] = min(1.5, max(0.0, float(self.temp_var.get().strip())))
+        except ValueError:
+            lcfg["temperature"] = 0.3
+
+        ocfg = cfg.setdefault("ollama", {})
+        ocfg["url"] = self.ollama_url_var.get().strip() or llm_client.DEFAULT_OLLAMA_URL
+        ocfg["model"] = self.ollama_model_var.get().strip() or "qwen2.5:7b"
+        return cfg
+
+    def _on_test_connection(self) -> None:
+        draft_cfg = self._draft_cfg()
+        ws = self._app._workspace_dir()
+        want = draft_cfg["llm"]["provider"]
+        key_override: str | None = None
+        if want in llm_client.CLOUD_PROVIDERS:
+            entered = self._key_vars[want].get().strip()
+            if entered:
+                key_override = entered
+        elif want == "auto":
+            for p in llm_client.CLOUD_PROVIDERS:
+                entered = self._key_vars[p].get().strip()
+                if entered:
+                    want = p
+                    key_override = entered
+                    break
+
+        self._test_btn.configure(state="disabled", text="Testing...")
+        self._status_lbl.configure(text=f"Testing {want} connection...", text_color="#60a5fa")
+
+        def _worker() -> None:
+            ok, msg = llm_client.test_connection(
+                draft_cfg, ws, provider=want, api_key=key_override
+            )
+
+            def _apply() -> None:
+                if not self.winfo_exists():
+                    return
+                self._test_btn.configure(state="normal", text="Test Connection")
+                self._status_lbl.configure(
+                    text=msg, text_color="#34d399" if ok else "#f87171"
+                )
+
+            self.after(0, _apply)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_save(self) -> None:
+        ws = self._app._workspace_dir()
+        try:
+            # 1. Surgically update ONLY llm & ollama blocks in config.json (preserving tiktok/whisper/subtitles/reframe)
+            raw_cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            draft = self._draft_cfg()
+            existing_llm = raw_cfg.get("llm") if isinstance(raw_cfg.get("llm"), dict) else {}
+            existing_llm.update(draft["llm"])
+            raw_cfg["llm"] = existing_llm
+            existing_ollama = raw_cfg.get("ollama") if isinstance(raw_cfg.get("ollama"), dict) else {}
+            existing_ollama["url"] = draft["ollama"]["url"]
+            existing_ollama["model"] = draft["ollama"]["model"]
+            raw_cfg["ollama"] = existing_ollama
+            CONFIG_PATH.write_text(
+                json.dumps(raw_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+
+            # 2. Save/clear keys ONLY in workspace/llm_keys.json (0600)
+            for prov in llm_client.CLOUD_PROVIDERS:
+                typed = self._key_vars[prov].get().strip()
+                if typed:
+                    llm_client.save_api_key(ws, prov, typed)
+                    self._key_vars[prov].set("")
+                    self._key_cleared.discard(prov)
+                elif prov in self._key_cleared:
+                    llm_client.save_api_key(ws, prov, "")
+                    self._key_cleared.discard(prov)
+        except Exception as exc:
+            self._status_lbl.configure(text=f"Save failed: {exc}", text_color="#f87171")
+            return
+
+        self._refresh_key_badges()
+        self._app._refresh_llm_badge()
+        self._app._append_log(
+            f"[gui] Saved AI/LLM settings (provider={draft['llm']['provider']}); keys stored in workspace/{llm_client.KEYS_FILENAME}.\n"
+        )
+        self._status_lbl.configure(
+            text=f"Saved! Active provider: {draft['llm']['provider']} ✓", text_color="#34d399"
+        )
+
+
 class AutoClipperApp(ctk.CTk):
     """Main desktop GUI window for auto-clipper."""
 
@@ -3531,6 +4047,7 @@ class AutoClipperApp(ctk.CTk):
         self._preview_window: SplitPreviewWindow | None = None
         self._tiktok_window: TikTokManagerWindow | None = None
         self._review_window: ClipReviewWindow | None = None
+        self._llm_window: LLMSettingsWindow | None = None
         self._copy_feedback_after_id: str | None = None
         self._action_buttons: list[ctk.CTkButton] = []
 
@@ -3583,6 +4100,7 @@ class AutoClipperApp(ctk.CTk):
         self._build_ui(model_choices, default_max_clips)
         self._refresh_source_hint()
         self._refresh_tiktok_badge()
+        self._refresh_llm_badge()
         self._set_status("Idle")
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -3946,12 +4464,41 @@ class AutoClipperApp(ctk.CTk):
         for col in range(4):
             card.grid_columnconfigure(col, weight=1, uniform="settings")
 
+        hdr = ctk.CTkFrame(card, fg_color="transparent")
+        hdr.grid(row=0, column=0, columnspan=4, sticky="ew", padx=14, pady=(10, 4))
+        hdr.grid_columnconfigure(0, weight=1)
+
         ctk.CTkLabel(
-            card,
+            hdr,
             text="PIPELINE & REFRAMING SETTINGS",
             text_color=TEXT_MUTED,
             font=ctk.CTkFont(size=11, weight="bold"),
-        ).grid(row=0, column=0, columnspan=4, sticky="w", padx=14, pady=(10, 4))
+        ).grid(row=0, column=0, sticky="w")
+
+        self._llm_badge = ctk.CTkLabel(
+            hdr,
+            text="  ●  AI: Local / Offline  ",
+            corner_radius=10,
+            height=24,
+            padx=8,
+            fg_color="#232938",
+            text_color=TEXT_MUTED,
+            font=ctk.CTkFont(size=11, weight="bold"),
+        )
+        self._llm_badge.grid(row=0, column=1, sticky="e", padx=(0, 8))
+
+        ctk.CTkButton(
+            hdr,
+            text="AI / LLM Setup",
+            width=124,
+            height=26,
+            fg_color=BTN_SECONDARY,
+            hover_color=BTN_SECONDARY_HOVER,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._open_llm_settings,
+        ).grid(row=0, column=2, sticky="e")
 
         # Row 1: Layout | Split Preset | Clip Mode | Whisper Model
         self._make_dropdown(
@@ -4611,6 +5158,31 @@ class AutoClipperApp(ctk.CTk):
         else:
             self._tiktok_window = TikTokManagerWindow(self)
 
+    def _refresh_llm_badge(self) -> None:
+        cfg = self._load_config()
+        label, configured = llm_client.summarize_provider_status(
+            cfg, self._workspace_dir(), check_ollama=False
+        )
+        if configured:
+            self._llm_badge.configure(
+                text=f"  ●  AI: {label}  ",
+                fg_color="#064e3b",
+                text_color="#34d399",
+            )
+        else:
+            self._llm_badge.configure(
+                text=f"  ●  AI: {label}  ",
+                fg_color="#232938",
+                text_color=TEXT_MUTED,
+            )
+
+    def _open_llm_settings(self) -> None:
+        if self._llm_window is not None and self._llm_window.winfo_exists():
+            self._llm_window.lift()
+            self._llm_window.focus_force()
+        else:
+            self._llm_window = LLMSettingsWindow(self)
+
     def _open_clip_review(self, *, continue_pipeline: bool = False) -> None:
         ws = self._workspace_dir()
         queued = self.get_queued_sources()
@@ -4734,7 +5306,7 @@ class AutoClipperApp(ctk.CTk):
             (
                 f"Delete cached pipeline files in workspace/ ({len(entries)} item(s), {size_str})?\n\n"
                 "This removes cached source video, audio, transcript, clips, subtitles, and previews.\n"
-                "Output clips and TikTok account/queue files are preserved."
+                "Output clips, TikTok account/queue files, and saved LLM API keys are preserved."
             ),
             parent=self,
         )
@@ -4751,7 +5323,7 @@ class AutoClipperApp(ctk.CTk):
 
         self._append_log(
             f"[gui] Cleared workspace cache: removed {removed} item(s), freed {_format_bytes(freed_bytes)} "
-            "(TikTok auth/queue preserved).\n"
+            "(TikTok auth/queue & LLM keys preserved).\n"
         )
         for err in errors:
             self._append_log(f"[gui] warning: could not remove cache item {err}\n")
@@ -5161,6 +5733,8 @@ class AutoClipperApp(ctk.CTk):
     def _on_close(self) -> None:
         if self._review_window is not None and self._review_window.winfo_exists():
             self._review_window._close_immediately()
+        if self._llm_window is not None and self._llm_window.winfo_exists():
+            self._llm_window.destroy()
         if self._proc is not None:
             self._stop_process()
         self.destroy()

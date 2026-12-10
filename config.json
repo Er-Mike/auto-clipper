@@ -20,6 +20,19 @@
     "refine_timeout_seconds": 120,
     "auto_social_copy": true
   },
+  "llm": {
+    "_note": "provider: 'auto' uses a configured cloud API key (gemini -> groq -> openai_compat) and falls back to local Ollama or offline heuristics. Store API keys in workspace/llm_keys.json (permissions 0600) or env vars (GEMINI_API_KEY, GROQ_API_KEY, OPENAI_API_KEY, LLM_API_KEY).",
+    "provider": "auto",
+    "gemini_model": "gemini-2.5-flash",
+    "groq_model": "llama-3.3-70b-versatile",
+    "openai_base_url": "https://api.openai.com/v1",
+    "openai_model": "gpt-4o-mini",
+    "temperature": 0.3,
+    "timeout_seconds": 60,
+    "max_retries": 2,
+    "chunk_minutes": 20,
+    "use_for_social_copy": true
+  },
   "clips": {
     "_note": "count_mode: 'auto' treats max_clips as an upper limit and only keeps moments scoring >= auto_min_score (1-10); 'fixed' picks the top max_clips non-overlapping moments regardless of score.",
     "count_mode": "auto",

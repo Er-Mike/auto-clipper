@@ -8,6 +8,7 @@ import json
 import re
 from pathlib import Path
 
+import llm_client
 from clip_finder import (
     clip_bounds,
     compose_tiktok_caption,
@@ -16,7 +17,7 @@ from clip_finder import (
     make_tagger,
     normalize_hashtags,
     read_clips,
-    refine_with_ollama,
+    refine_with_llm,
     refresh_social_copy,
 )
 from cover import generate_cover
@@ -220,11 +221,17 @@ def render_all(workspace: Path, output: Path, cfg: dict, layout: str, split_pres
 
     want_covers = bool(cfg.get("cover", {}).get("enabled", True)) if make_covers is None else make_covers
     profile = load_audio_profile(workspace / "audio.wav", cfg.get("auto", {})) if (want_covers or needs_ai_copy) else None
-    ocfg = cfg.get("ollama", {})
-    if needs_ai_copy and ocfg and bool(ocfg.get("auto_social_copy", True)):
-        refine_with_ollama(
-            clips, segs, make_tagger(profile, cfg.get("auto", {})), ocfg,
-            tcfg=cfg.get("tiktok", {}), lang=lang, social_only=True, quiet_unavailable=True,
+    if needs_ai_copy and llm_client.should_use_llm_for_social_copy(cfg):
+        refine_with_llm(
+            clips,
+            segs,
+            make_tagger(profile, cfg.get("auto", {})),
+            cfg,
+            workspace=workspace,
+            tcfg=cfg.get("tiktok", {}),
+            lang=lang,
+            social_only=True,
+            quiet_unavailable=True,
         )
 
     subs_dir = workspace / "subs"

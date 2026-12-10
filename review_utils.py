@@ -33,6 +33,7 @@ except ImportError:
     Image = ImageOps = None
 
 import clip_finder
+import llm_client
 from transcriber import hms
 
 BATCH_META_FILENAME = ".batch_meta.json"
@@ -1421,13 +1422,14 @@ def regenerate_clip_social(
         clip_finder.enrich_clip_social(target, clip_text=clean_text, tcfg=tcfg, lang=lang)
 
     refreshed = batch[-1]
-    if use_ollama and ocfg and bool(ocfg.get("auto_social_copy", True)) and patched_segs:
+    if use_ollama and llm_client.should_use_llm_for_social_copy(cfg) and patched_segs:
         single_list = [refreshed]
-        clip_finder.refine_with_ollama(
+        clip_finder.refine_with_llm(
             single_list,
             patched_segs,
             tagger,
-            ocfg,
+            cfg,
+            workspace=workspace,
             tcfg=tcfg,
             lang=lang,
             social_only=True,

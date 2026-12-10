@@ -42,6 +42,7 @@ PROTECTED_FILENAMES = frozenset(
         tiktok.AUTH_FILENAME,
         tiktok.QUEUE_FILENAME,
         tiktok.QUEUE_LOCK_FILENAME,
+        "llm_keys.json",
         TICK_LOCK_FILENAME,
         SCHEDULER_LOG_FILENAME,
     }

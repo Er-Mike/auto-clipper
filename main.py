@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlparse
 
 import clip_finder
 import downloader
+import llm_client
 import renderer
 import scheduler
 import tiktok
@@ -64,8 +65,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--lang", default="en", help="Transcription language (default: en)")
     p.add_argument("--mode", choices=clip_finder.MODES, default="auto",
                    help="Clip selection: auto = local audio+text highlight detector, no LLM needed (default); "
-                        "hybrid = auto + Ollama polishes titles/hooks when it is running; "
-                        "ollama = local LLM picks the clips; manual = prompt files for Claude Web")
+                        "hybrid = auto + active Cloud/Local LLM polishes titles/hooks/copy; "
+                        "llm = active Cloud/Local LLM (Gemini/Groq/OpenAI-compat/Ollama) picks clips with auto fallback; "
+                        "ollama = local Ollama LLM picks the clips; manual = prompt files for Claude Web")
+    p.add_argument("--llm-provider", choices=llm_client.PROVIDER_CHOICES, default=None,
+                   help="Override LLM provider from config.json (auto, gemini, groq, openai_compat, ollama)")
+    p.add_argument("--llm-model", default=None,
+                   help="Override model name for the active LLM provider (e.g. gemini-2.5-flash, llama-3.3-70b-versatile)")
+    p.add_argument("--llm-status", action="store_true",
+                   help="Show resolved LLM provider and configured key sources (never prints secrets) and exit")
+    p.add_argument("--llm-test", action="store_true",
+                   help="Run a quick connectivity test against the active LLM provider and exit")
     p.add_argument("--max-clips", type=int, default=None,
                    help="In count-mode 'auto': maximum clips allowed (fewer if not enough strong moments). "
                         "In count-mode 'fixed': exact target number of clips "
@@ -269,6 +279,49 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     output = out_raw if out_raw.is_absolute() else (ROOT / out_raw)
     workspace.mkdir(parents=True, exist_ok=True)
     source = workspace / "source.mp4"
+
+    # Apply CLI LLM overrides in-memory only (never mutates config.json)
+    if args.llm_provider:
+        cfg.setdefault("llm", {})["provider"] = args.llm_provider
+    if args.llm_model:
+        eff_prov = (args.llm_provider or cfg.get("llm", {}).get("provider") or "auto").strip().lower()
+        if eff_prov == "ollama":
+            cfg.setdefault("ollama", {})["model"] = args.llm_model
+        elif eff_prov == "gemini":
+            cfg.setdefault("llm", {})["gemini_model"] = args.llm_model
+        elif eff_prov == "groq":
+            cfg.setdefault("llm", {})["groq_model"] = args.llm_model
+        elif eff_prov == "openai_compat":
+            cfg.setdefault("llm", {})["openai_model"] = args.llm_model
+        else:
+            probe = llm_client.resolve_provider(cfg, root_workspace, check_ollama=False)
+            if probe is not None and probe.provider == "gemini":
+                cfg.setdefault("llm", {})["gemini_model"] = args.llm_model
+            elif probe is not None and probe.provider == "groq":
+                cfg.setdefault("llm", {})["groq_model"] = args.llm_model
+            elif probe is not None and probe.provider == "openai_compat":
+                cfg.setdefault("llm", {})["openai_model"] = args.llm_model
+            else:
+                cfg.setdefault("ollama", {})["model"] = args.llm_model
+
+    if args.llm_status:
+        lcfg = llm_client.llm_cfg(cfg)
+        resolved = llm_client.resolve_provider(cfg, root_workspace, check_ollama=True, ollama_timeout=2.0)
+        print(f"[llm] configured provider: {lcfg.get('provider', 'auto')}")
+        print(f"[llm] active resolved:     {resolved.label if resolved else 'none (local offline fallback)'}")
+        for prov in llm_client.CLOUD_PROVIDERS:
+            src = llm_client.key_status(root_workspace, prov)
+            m_key = {"gemini": "gemini_model", "groq": "groq_model", "openai_compat": "openai_model"}[prov]
+            print(f"[llm]   {prov:<14} model={lcfg.get(m_key)}  key={src}")
+        print(f"[llm]   {'ollama':<14} model={cfg.get('ollama', {}).get('model')}  url={cfg.get('ollama', {}).get('url')}")
+        return 0
+
+    if args.llm_test:
+        ok, msg = llm_client.test_connection(
+            cfg, root_workspace, provider=args.llm_provider, model=args.llm_model
+        )
+        print(f"[llm] {msg}")
+        return 0 if ok else 1
 
     max_clips = args.max_clips if args.max_clips is not None else int(cfg["clips"].get("max_clips", 8))
     if max_clips < 1:

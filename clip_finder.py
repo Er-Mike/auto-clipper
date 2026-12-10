@@ -2,7 +2,8 @@
 
   --mode auto    (default) fully local multimodal highlight detector: audio loudness / dynamics from audio.wav
                  + speech pacing and hook words from words.json. No GPU, no Ollama, no network.
-  --mode hybrid  auto, then a local Ollama model polishes titles/hooks if it is running (silent fallback).
+  --mode hybrid  auto, then an active LLM (Gemini/Groq/OpenAI-compat or local Ollama) polishes titles/hooks/copy (silent fallback).
+  --mode llm     every audio-tagged transcript chunk goes to the active Cloud/Local LLM (falls back to auto if unavailable).
   --mode ollama  every transcript chunk goes to a local Ollama model; lines carry audio tags such as
                  [LOUD REACTION] so the model can "hear" hype moments.
   --mode manual  writes ready-to-paste prompt files into workspace/prompts/ (Claude Web), then validates clips.json.
@@ -25,9 +26,10 @@ from pathlib import Path
 import numpy as np
 import requests
 
+import llm_client
 from transcriber import hms
 
-MODES = ("auto", "hybrid", "ollama", "manual")
+MODES = ("auto", "hybrid", "llm", "ollama", "manual")
 COUNT_MODES = ("auto", "fixed")
 DEFAULT_AUTO_MIN_SCORE = 6.0
 CLIPS_META = ".clips_meta.json"
@@ -142,12 +144,13 @@ def per_chunk_range(
     max_clips: int | None = None,
     count_mode: str = "auto",
     min_score: float | None = None,
+    chunk_minutes: float | None = None,
 ) -> tuple[int, int]:
     """How many clips to ask the LLM for in this chunk (0..hi in auto count_mode, target range in fixed)."""
     _ = min_score
     ccfg = cfg["clips"]
     dur = max(0.0, chunk[-1][1] - chunk[0][0])
-    full = float(cfg.get("ollama", {}).get("chunk_minutes", 15)) * 60
+    full = float(chunk_minutes if chunk_minutes is not None else cfg.get("ollama", {}).get("chunk_minutes", 15)) * 60
     scale = min(1.0, dur / full) if full > 0 else 1.0
     fit_cap = max(1, int(dur // max(float(ccfg.get("min_seconds", 25)), 10.0)))
     base_hi = max(1, round(int(ccfg.get("per_chunk_max", 6)) * scale))
@@ -2631,76 +2634,58 @@ def auto_select(
     return _Engine(words, profile, cfg, lang=lang).run(max_clips, count_mode=count_mode, min_score=min_score)
 
 
-# ----------------------------------------------------------------------------- Ollama
+# ----------------------------------------------------------------------------- Ollama & Cloud LLM layer
 EMBED_MODEL_RE = re.compile(r"(?:embed|bge-|nomic-embed|mxbai-embed|minilm|arctic-embed|e5-)", re.IGNORECASE)
 PREFERRED_MODEL_PREFIXES = ("qwen2.5", "qwen3", "llama3", "gemma3", "gemma2", "mistral", "phi4", "phi3", "deepseek")
 
 
 def resolve_ollama_model(ocfg: dict, timeout: float = 1.8, verbose: bool = True) -> str | None:
     """Return an available local Ollama chat/instruct model name (configured model first, or best installed fallback)."""
-    url = str(ocfg.get("url") or "http://localhost:11434/api/generate")
-    base = url.split("/api/")[0]
-    try:
-        resp = requests.get(f"{base}/api/tags", timeout=timeout)
-        if resp.status_code != 200:
-            return None
-        names = [str(m.get("name", "")).strip() for m in resp.json().get("models", []) if m.get("name")]
-    except (requests.RequestException, ValueError):
-        return None
-    if not names:
-        if verbose:
-            print("[find] Ollama is running but no models are installed yet")
-        return None
-
-    want = str(ocfg.get("model") or "qwen2.5:7b").strip()
-    for n in names:
-        if n == want or (":" not in want and n.startswith(want + ":")):
-            return n
-
-    chat_models = [n for n in names if not EMBED_MODEL_RE.search(n)]
-    if not chat_models:
-        return None
-
-    def _rank(name: str) -> tuple[int, str]:
-        low = name.lower()
-        for idx, pref in enumerate(PREFERRED_MODEL_PREFIXES):
-            if low.startswith(pref):
-                return idx, low
-        return len(PREFERRED_MODEL_PREFIXES), low
-
-    chosen = sorted(chat_models, key=_rank)[0]
-    if verbose:
-        print(f"[find] configured Ollama model '{want}' not found; using installed local model '{chosen}'")
-    return chosen
+    return llm_client.resolve_ollama_model(ocfg, timeout=timeout, verbose=verbose)
 
 
 def _ollama_generate(ocfg: dict, prompt: str, timeout: float | None = None,
                      num_predict: int | None = None, model: str | None = None) -> str:
-    options = {"temperature": ocfg.get("temperature", 0.35), "num_ctx": ocfg.get("num_ctx", 10240)}
-    if num_predict:
-        options["num_predict"] = num_predict
-    active_model = model or ocfg["model"]
-    payload = {"model": active_model, "prompt": prompt, "stream": False, "format": "json", "options": options}
-    try:
-        resp = requests.post(ocfg["url"], json=payload, timeout=timeout or ocfg.get("timeout_seconds", 900))
-    except (requests.ConnectionError, requests.Timeout) as exc:
-        raise RuntimeError(
-            f"Cannot reach Ollama at {ocfg['url']} - start it with `ollama serve` "
-            f"and make sure the model exists: `ollama pull {active_model}`"
-        ) from exc
-    if resp.status_code != 200:
-        raise RuntimeError(f"Ollama returned HTTP {resp.status_code}: {resp.text[:300]}")
-    return resp.json().get("response", "")
+    return llm_client.generate_json(
+        {"ollama": ocfg},
+        None,
+        prompt,
+        provider="ollama",
+        model=model or ocfg.get("model"),
+        timeout=timeout or ocfg.get("timeout_seconds", 900),
+        temperature=ocfg.get("temperature", 0.35),
+        json_mode=True,
+        max_tokens=num_predict,
+        max_retries=0,
+    )
+
+
+def _ask_llm(
+    cfg: dict,
+    workspace: Path | None,
+    prompt: str,
+    *,
+    resolved: llm_client.ResolvedLLM,
+    attempts: int = 3,
+) -> list[dict]:
+    for attempt in range(1, attempts + 1):
+        raw = llm_client.generate_json(cfg, workspace, prompt, resolved=resolved, json_mode=True)
+        items = _parse_model_output(raw)
+        if items is not None:
+            return items
+        print(f"[find]   model ({resolved.label}) returned invalid JSON (attempt {attempt}/{attempts})")
+    print("[find]   giving up on this chunk")
+    return []
 
 
 def _ask_ollama(ocfg: dict, prompt: str, attempts: int = 3, model: str | None = None) -> list[dict]:
-    for attempt in range(1, attempts + 1):
-        items = _parse_model_output(_ollama_generate(ocfg, prompt, model=model))
-        if items is not None:
-            return items
-        print(f"[find]   model returned invalid JSON (attempt {attempt}/{attempts})")
-    print("[find]   giving up on this chunk")
-    return []
+    active_model = model or ocfg["model"]
+    resolved = llm_client.ResolvedLLM(
+        provider="ollama",
+        model=active_model,
+        base_url=str(ocfg.get("url") or llm_client.DEFAULT_OLLAMA_URL),
+    )
+    return _ask_llm({"ollama": ocfg}, None, prompt, resolved=resolved, attempts=attempts)
 
 
 def ollama_available(ocfg: dict) -> bool:
@@ -2708,18 +2693,44 @@ def ollama_available(ocfg: dict) -> bool:
     return resolve_ollama_model(ocfg, timeout=2.5, verbose=True) is not None
 
 
-def refine_with_ollama(clips: list[dict], segs, tagger, ocfg: dict,
-                       tcfg: dict | None = None, lang: str = "en",
-                       social_only: bool = False, quiet_unavailable: bool = False) -> int:
-    """Let a local Ollama LLM craft distinct, clip-pertinent titles, descriptions and hashtags across the batch.
+def refine_with_llm(
+    clips: list[dict],
+    segs,
+    tagger,
+    cfg: dict,
+    workspace: Path | None = None,
+    *,
+    tcfg: dict | None = None,
+    lang: str = "en",
+    social_only: bool = False,
+    quiet_unavailable: bool = False,
+    provider: str | None = None,
+    model: str | None = None,
+) -> int:
+    """Let the active Cloud/Local LLM craft distinct, clip-pertinent titles, descriptions and hashtags across the batch.
     Never raises; returns the number of updated clips."""
-    model = resolve_ollama_model(ocfg, timeout=1.5 if quiet_unavailable else 2.5, verbose=not quiet_unavailable)
-    if not model:
-        if not quiet_unavailable:
-            print("[find] hybrid: Ollama not available, keeping the locally generated titles/hooks/descriptions")
+    ocfg = cfg.get("ollama", {})
+    lcfg = llm_client.llm_cfg(cfg)
+    try:
+        resolved = llm_client.resolve_provider(
+            cfg,
+            workspace,
+            provider_override=provider,
+            model_override=model,
+            check_ollama=True,
+            ollama_timeout=1.5 if quiet_unavailable else 2.5,
+            verbose=not quiet_unavailable,
+        )
+    except ValueError as exc:
+        print(f"[find] LLM configuration error ({exc}); keeping locally generated copy")
         return 0
 
-    tcfg = tcfg or {}
+    if resolved is None:
+        if not quiet_unavailable:
+            print("[find] hybrid: no LLM provider available (configure an API key or start Ollama), keeping local copy")
+        return 0
+
+    tcfg = tcfg if tcfg is not None else cfg.get("tiktok", {})
     censor = bool(tcfg.get("censor_profanity_in_caption", True))
     max_tags = max(3, int(tcfg.get("max_hashtags", 7)))
     target_lang = _lang_name(lang)
@@ -2730,6 +2741,12 @@ def refine_with_ollama(clips: list[dict], segs, tagger, ocfg: dict,
     used_topic_tags: set[str] = set()
     updated = 0
     label = "social-ai" if social_only else "hybrid"
+    req_timeout = (
+        float(ocfg.get("refine_timeout_seconds", 120))
+        if resolved.provider == "ollama"
+        else float(lcfg.get("timeout_seconds", 60))
+    )
+    req_max_tokens = 300 if resolved.provider == "ollama" else 600
 
     for n, clip in enumerate(clips, 1):
         t0, t1 = parse_hms(clip["start"]), parse_hms(clip["end"])
@@ -2808,11 +2825,18 @@ def refine_with_ollama(clips: list[dict], segs, tagger, ocfg: dict,
             "TRANSCRIPT\n" + "\n".join(lines)
         )
         try:
-            text = _ollama_generate(
-                ocfg, prompt, timeout=ocfg.get("refine_timeout_seconds", 120), num_predict=300, model=model
+            text = llm_client.generate_json(
+                cfg,
+                workspace,
+                prompt,
+                timeout=req_timeout,
+                json_mode=True,
+                max_tokens=req_max_tokens,
+                resolved=resolved,
             )
         except RuntimeError as exc:
-            print(f"[find] {label}: Ollama stopped responding ({str(exc).splitlines()[0]}); keeping local copy")
+            err_head = str(exc).splitlines()[0]
+            print(f"[find] {label}: {resolved.provider} failed ({err_head}); keeping local copy")
             break
         obj = next((v for v in _json_values(text) if isinstance(v, dict)), None)
         if not obj:
@@ -2853,8 +2877,8 @@ def refine_with_ollama(clips: list[dict], segs, tagger, ocfg: dict,
             changed = True
 
         updated += int(changed)
-        print(f"[find] {label} ({model}): clip {n}/{len(clips)} refined" if changed
-              else f"[find] {label} ({model}): clip {n}/{len(clips)} unchanged")
+        print(f"[find] {label} ({resolved.label}): clip {n}/{len(clips)} refined" if changed
+              else f"[find] {label} ({resolved.label}): clip {n}/{len(clips)} unchanged")
 
     if not social_only:
         _unique_titles(clips)
@@ -2863,6 +2887,24 @@ def refine_with_ollama(clips: list[dict], segs, tagger, ocfg: dict,
         clips, segs, tcfg=tcfg, lang=lang, tagger=tagger, overwrite=False, diversify_existing=True
     )
     return updated
+
+
+def refine_with_ollama(clips: list[dict], segs, tagger, ocfg: dict,
+                       tcfg: dict | None = None, lang: str = "en",
+                       social_only: bool = False, quiet_unavailable: bool = False) -> int:
+    """Backward-compatible wrapper targeting local Ollama (use refine_with_llm for unified cloud + Ollama support)."""
+    return refine_with_llm(
+        clips,
+        segs,
+        tagger,
+        {"ollama": ocfg or {}, "tiktok": tcfg or {}},
+        workspace=None,
+        tcfg=tcfg,
+        lang=lang,
+        social_only=social_only,
+        quiet_unavailable=quiet_unavailable,
+        provider="ollama",
+    )
 
 
 def refresh_social_copy(
@@ -2913,10 +2955,17 @@ def refresh_social_copy(
     else:
         target_clips = clips
 
-    ocfg = cfg.get("ollama", {})
-    if use_ollama and ocfg and bool(ocfg.get("auto_social_copy", True)):
-        refine_with_ollama(
-            target_clips, segs, tagger, ocfg, tcfg=tcfg, lang=lang, social_only=True, quiet_unavailable=True
+    if use_ollama and llm_client.should_use_llm_for_social_copy(cfg):
+        refine_with_llm(
+            target_clips,
+            segs,
+            tagger,
+            cfg,
+            workspace=workspace,
+            tcfg=tcfg,
+            lang=lang,
+            social_only=True,
+            quiet_unavailable=True,
         )
         if only:
             enrich_clips_social_batch(
@@ -3025,60 +3074,112 @@ def find_clips(
     profile = load_audio_profile(workspace / "audio.wav", acfg)
     tagger = make_tagger(profile, acfg)
 
-    if mode in ("auto", "hybrid"):
+    def _run_local_auto(*, polish_mode: str) -> list[dict]:
         words = load_words(workspace / "words.json")
         raw_clips, details = auto_select(
             words, profile, cfg, max_clips, lang=lang, count_mode=count_mode, min_score=eff_min
         )
-        clips = _finalize(
+        local_clips = _finalize(
             raw_clips, ratio, max_clips, count_mode=count_mode, min_score=eff_min if count_mode == "auto" else None
         )
-        if not clips:
+        if not local_clips:
             if count_mode == "auto" and allow_zero:
                 _clear_stale_clips_on_empty(workspace, clips_path)
                 return []
             raise RuntimeError(
                 "Auto mode found no valid moments that fit clip duration bounds. "
-                "Lower clips.min_seconds in config.json or try --mode ollama."
+                "Lower clips.min_seconds in config.json or try --mode llm."
             )
-        enrich_clips_social_batch(clips, segs, tcfg=tcfg, lang=lang, tagger=tagger, overwrite=True)
-        if mode == "hybrid":
-            refine_with_ollama(clips, segs, tagger, ocfg, tcfg=tcfg, lang=lang, social_only=False)
-        elif ocfg and bool(ocfg.get("auto_social_copy", True)):
-            # Opportunistically upgrade social post_title/description/hashtags if a local Ollama server is running
-            refine_with_ollama(
-                clips, segs, tagger, ocfg, tcfg=tcfg, lang=lang, social_only=True, quiet_unavailable=True
+        enrich_clips_social_batch(local_clips, segs, tcfg=tcfg, lang=lang, tagger=tagger, overwrite=True)
+        if polish_mode == "hybrid":
+            refine_with_llm(
+                local_clips, segs, tagger, cfg, workspace=workspace, tcfg=tcfg, lang=lang, social_only=False
             )
-        _save(clips, clips_path, details, backup=True)
+        elif polish_mode == "auto" and llm_client.should_use_llm_for_social_copy(cfg):
+            # Opportunistically upgrade social post_title/description/hashtags if a Cloud LLM or Ollama is active
+            refine_with_llm(
+                local_clips,
+                segs,
+                tagger,
+                cfg,
+                workspace=workspace,
+                tcfg=tcfg,
+                lang=lang,
+                social_only=True,
+                quiet_unavailable=True,
+            )
+        _save(local_clips, clips_path, details, backup=True)
         _write_clips_meta(
-            workspace, clips_path, transcript, mode, max_clips, ccfg, len(clips),
+            workspace, clips_path, transcript, mode, max_clips, ccfg, len(local_clips),
             count_mode=count_mode, min_score=eff_min,
         )
-        return clips
+        return local_clips
 
-    if mode == "ollama":
-        active_model = resolve_ollama_model(ocfg, timeout=3.0, verbose=True) or ocfg["model"]
-        chunks = make_chunks(segs, ocfg["chunk_minutes"], ccfg.get("chunk_overlap_seconds", 45))
+    if mode in ("auto", "hybrid"):
+        return _run_local_auto(polish_mode=mode)
+
+    if mode in ("llm", "ollama"):
+        force_provider = "ollama" if mode == "ollama" else None
+        resolved = llm_client.resolve_provider(
+            cfg,
+            workspace,
+            provider_override=force_provider,
+            check_ollama=True,
+            ollama_timeout=3.0,
+            verbose=True,
+        )
+        if resolved is None:
+            if mode == "llm":
+                print(
+                    "[find] llm: no cloud API key configured and Ollama is offline — "
+                    "falling back to local 'auto' detector"
+                )
+                return _run_local_auto(polish_mode="none")
+            resolved = llm_client.ResolvedLLM(
+                provider="ollama",
+                model=str(ocfg.get("model") or "qwen2.5:7b"),
+                base_url=str(ocfg.get("url") or llm_client.DEFAULT_OLLAMA_URL),
+            )
+
+        chunk_mins = llm_client.effective_chunk_minutes(cfg, resolved)
+        chunks = make_chunks(segs, chunk_mins, ccfg.get("chunk_overlap_seconds", 45))
         items: list[dict] = []
         seen_titles: list[str] = []
         seen_tags: list[str] = []
+        api_error: str | None = None
         for i, chunk in enumerate(chunks, 1):
-            rng = per_chunk_range(chunk, cfg, len(chunks), max_clips, count_mode=count_mode, min_score=eff_min)
+            rng = per_chunk_range(
+                chunk,
+                cfg,
+                len(chunks),
+                max_clips,
+                count_mode=count_mode,
+                min_score=eff_min,
+                chunk_minutes=chunk_mins,
+            )
             ask_desc = (
                 f"asking for 0-{rng[1]} strong clips, min_score={eff_min:g}"
                 if count_mode == "auto"
                 else f"asking for {rng[0]}-{rng[1]} clips"
             )
-            print(f"[find] chunk {i}/{len(chunks)} ({hms(chunk[0][0])} - {hms(chunk[-1][1])}) -> {active_model} "
+            print(f"[find] chunk {i}/{len(chunks)} ({hms(chunk[0][0])} - {hms(chunk[-1][1])}) -> {resolved.label} "
                   f"({ask_desc})")
-            found = _ask_ollama(
-                ocfg,
-                build_prompt(
-                    chunk, i, len(chunks), ccfg, as_object=True, tagger=tagger, per_chunk=rng, lang=lang,
-                    used_titles=seen_titles, used_tags=seen_tags, count_mode=count_mode, min_score=eff_min,
-                ),
-                model=active_model,
-            )
+            try:
+                found = _ask_llm(
+                    cfg,
+                    workspace,
+                    build_prompt(
+                        chunk, i, len(chunks), ccfg, as_object=True, tagger=tagger, per_chunk=rng, lang=lang,
+                        used_titles=seen_titles, used_tags=seen_tags, count_mode=count_mode, min_score=eff_min,
+                    ),
+                    resolved=resolved,
+                )
+            except RuntimeError as exc:
+                if mode == "llm":
+                    api_error = str(exc).splitlines()[0]
+                    print(f"[find] llm: {api_error}")
+                    break
+                raise
             print(f"[find]   {len(found)} candidate clip(s)")
             for f in found:
                 if f.get("post_title"):
@@ -3087,6 +3188,13 @@ def find_clips(
                     if tg.lstrip("#") not in HASHTAG_BANNED_WORDS:
                         seen_tags.append(tg)
             items += found
+
+        if api_error and not items:
+            print("[find] llm: falling back to local 'auto' detector so the pipeline continues cleanly")
+            return _run_local_auto(polish_mode="none")
+        if api_error and items:
+            print(f"[find] llm: continuing with {len(items)} candidate(s) collected before the error")
+
         norm = normalize_clips(items, segs, ccfg, snap=True, default_score=None, tcfg=tcfg, lang=lang)
         kept = dedupe(norm, ratio)
 
@@ -3125,6 +3233,9 @@ def find_clips(
                     _clear_stale_clips_on_empty(workspace, clips_path)
                     return []
                 else:
+                    if mode == "llm":
+                        print("[find] llm: model returned no usable clips — falling back to local 'auto' detector")
+                        return _run_local_auto(polish_mode="none")
                     raise RuntimeError("The model returned no usable clips; try a larger Ollama model or --mode auto")
             else:
                 enrich_clips_social_batch(
@@ -3145,6 +3256,9 @@ def find_clips(
             )
             clips = _finalize(kept, ratio, max_clips, count_mode="fixed", min_score=None)
             if not clips:
+                if mode == "llm":
+                    print("[find] llm: model returned no usable clips — falling back to local 'auto' detector")
+                    return _run_local_auto(polish_mode="none")
                 raise RuntimeError("The model returned no usable clips; try a larger Ollama model or --mode auto")
             if len(clips) < max_clips:
                 video_span = max(0.0, segs[-1][1] - segs[0][0])
