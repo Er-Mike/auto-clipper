@@ -23,11 +23,45 @@ import customtkinter as ctk
 from PIL import Image
 
 import clip_finder
+import instagram_pub
 import llm_client
+import publisher
 import renderer
 import review_utils
 import scheduler
 import tiktok
+import ui_theme as th
+import youtube_pub
+from ui_theme import (
+    BG_CARD,
+    BG_CONSOLE,
+    BG_INPUT,
+    BG_ROOT,
+    BORDER_INPUT,
+    BORDER_SUBTLE,
+    BTN_DANGER,
+    BTN_DANGER_HOVER,
+    BTN_PINK,
+    BTN_PINK_HOVER,
+    BTN_PRIMARY,
+    BTN_PRIMARY_HOVER,
+    BTN_REVIEW,
+    BTN_REVIEW_HOVER,
+    BTN_SECONDARY,
+    BTN_SECONDARY_HOVER,
+    BTN_TEAL,
+    BTN_TEAL_HOVER,
+    COLOR_INSTAGRAM,
+    COLOR_INSTAGRAM_HOVER,
+    COLOR_TIKTOK,
+    COLOR_TIKTOK_HOVER,
+    COLOR_YOUTUBE,
+    COLOR_YOUTUBE_HOVER,
+    TEXT_DIM,
+    TEXT_MUTED,
+    TEXT_PRIMARY,
+    attach_tooltip,
+)
 
 ROOT = Path(__file__).resolve().parent
 MAIN_SCRIPT = ROOT / "main.py"
@@ -70,6 +104,31 @@ TIKTOK_PRIVACY_OPTIONS = list(tiktok.PRIVACY_LEVELS)
 
 TOKEN_SPLIT_RE = re.compile(r"(\r\n|\n|\r)")
 BATCH_PROGRESS_RE = re.compile(r"\[batch\s+(\d+)/(\d+)\]")
+STEP_PREFIX_RE = re.compile(
+    r"\[(download|transcribe|find|reframe|render|cover|audio|tiktok|youtube|instagram|publish|scheduler)\]",
+    re.IGNORECASE,
+)
+PIPELINE_STEP_SPECS: list[tuple[str, str]] = [
+    ("download", "1. Download"),
+    ("transcribe", "2. Transcribe"),
+    ("find", "3. Find Clips"),
+    ("render", "4. Render"),
+    ("publish", "5. Publish"),
+]
+_PREFIX_TO_STEP: dict[str, str] = {
+    "download": "download",
+    "transcribe": "transcribe",
+    "find": "find",
+    "reframe": "render",
+    "render": "render",
+    "cover": "render",
+    "audio": "render",
+    "tiktok": "publish",
+    "youtube": "publish",
+    "instagram": "publish",
+    "publish": "publish",
+    "scheduler": "publish",
+}
 QUEUE_PLACEHOLDER = "Paste one or more YouTube/Twitch URLs or local video paths (one per line)"
 PROTECTED_WORKSPACE_FILES = frozenset(
     {
@@ -86,36 +145,11 @@ PROTECTED_WORKSPACE_FILES = frozenset(
     }
 )
 
-# Color palette (obsidian dark theme)
-BG_ROOT = "#0f1117"
-BG_CARD = "#171b24"
-BG_INPUT = "#10131a"
-BG_CONSOLE = "#0b0d12"
-BORDER_SUBTLE = "#262c3a"
-BORDER_INPUT = "#2f374a"
-
-TEXT_PRIMARY = "#f1f5f9"
-TEXT_MUTED = "#94a3b8"
-TEXT_DIM = "#64748b"
-
-BTN_PRIMARY = "#2563eb"
-BTN_PRIMARY_HOVER = "#1d4ed8"
-BTN_SECONDARY = "#232938"
-BTN_SECONDARY_HOVER = "#2f374c"
-BTN_TEAL = "#0d9488"
-BTN_TEAL_HOVER = "#0f766e"
-BTN_PINK = "#db2777"
-BTN_PINK_HOVER = "#be185d"
-BTN_REVIEW = "#7c3aed"
-BTN_REVIEW_HOVER = "#6d28d9"
-BTN_DANGER = "#dc2626"
-BTN_DANGER_HOVER = "#b91c1c"
-
 BADGE_STYLES: dict[str, tuple[str, str]] = {
-    "Idle": ("#232938", "#94a3b8"),
-    "Running...": ("#1e3a8a", "#60a5fa"),
-    "Done": ("#064e3b", "#34d399"),
-    "Error": ("#7f1d1d", "#f87171"),
+    "Idle": (th.STATUS_NEUTRAL_BG, th.STATUS_NEUTRAL_FG),
+    "Running...": (th.STATUS_INFO_BG, th.STATUS_INFO_FG),
+    "Done": (th.STATUS_SUCCESS_BG, th.STATUS_SUCCESS_FG),
+    "Error": (th.STATUS_ERROR_BG, th.STATUS_ERROR_FG),
 }
 
 
@@ -4035,8 +4069,8 @@ class AutoClipperApp(ctk.CTk):
         super().__init__(fg_color=BG_ROOT, className="auto-clipper")
 
         self.title("Auto-Clipper")
-        self.geometry("1140x950")
-        self.minsize(940, 790)
+        self.geometry("1160x920")
+        self.minsize(960, 740)
 
         self._icon_photo: tk.PhotoImage | None = None
         self._header_icon: ctk.CTkImage | None = None
@@ -4058,6 +4092,12 @@ class AutoClipperApp(ctk.CTk):
         self._publish_window = None
         self._copy_feedback_after_id: str | None = None
         self._action_buttons: list[ctk.CTkButton] = []
+        self._settings_collapsed = False
+        self._active_pipeline_step: str | None = None
+        self._completed_pipeline_steps: set[str] = set()
+        self._step_pill_labels: dict[str, ctk.CTkLabel] = {}
+        self._plat_dot_labels: dict[str, ctk.CTkLabel] = {}
+        self._plat_tooltips: dict[str, th.ToolTip] = {}
 
         # Read current config.json values without altering config.json
         cfg = self._load_config()
@@ -4104,15 +4144,22 @@ class AutoClipperApp(ctk.CTk):
         self.auto_post_tiktok_var = tk.BooleanVar(
             value=bool(tiktok_cfg.get("auto_post_after_render", False))
         )
+        ws_init = self._workspace_dir()
+        yt_connected_init = youtube_pub.get_account_status(ws_init, cfg, verify_remote=False) is not None
+        ig_connected_init = instagram_pub.get_account_status(ws_init, cfg, verify_remote=False) is not None
+        self.plat_tiktok_var = tk.BooleanVar(value=True)
+        self.plat_youtube_var = tk.BooleanVar(value=yt_connected_init)
+        self.plat_instagram_var = tk.BooleanVar(value=ig_connected_init)
         self.normalize_audio_var = tk.BooleanVar(value=bool(audio_cfg.get("normalize", True)))
         self.cut_silences_var = tk.BooleanVar(value=bool(audio_cfg.get("cut_silences", False)))
         self.pause_for_review_var = tk.BooleanVar(value=False)
 
         self._build_ui(model_choices, default_max_clips)
         self._refresh_source_hint()
-        self._refresh_tiktok_badge()
+        self.refresh_platform_statuses()
         self._refresh_llm_badge()
         self._set_status("Idle")
+        self._reset_pipeline_tracker()
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(50, self._poll_events)
@@ -4177,7 +4224,7 @@ class AutoClipperApp(ctk.CTk):
 
     def _build_header(self) -> None:
         header = ctk.CTkFrame(self, fg_color="transparent")
-        header.grid(row=0, column=0, sticky="ew", padx=18, pady=(14, 6))
+        header.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 4))
         header.grid_columnconfigure(1, weight=1)
 
         title_wrap = ctk.CTkFrame(header, fg_color="transparent")
@@ -4185,78 +4232,138 @@ class AutoClipperApp(ctk.CTk):
 
         if self._header_icon is not None:
             ctk.CTkLabel(title_wrap, text="", image=self._header_icon).grid(
-                row=0, column=0, rowspan=2, padx=(0, 12), pady=2
+                row=0, column=0, rowspan=2, padx=(0, 10), pady=2
             )
 
         ctk.CTkLabel(
             title_wrap,
             text="Auto-Clipper",
             text_color=TEXT_PRIMARY,
-            font=ctk.CTkFont(size=22, weight="bold"),
+            font=ctk.CTkFont(size=20, weight="bold"),
         ).grid(row=0, column=1, sticky="w")
 
         ctk.CTkLabel(
             title_wrap,
-            text="16:9 YouTube / Twitch / Local Video  →  9:16 Subtitled Vertical Clips",
+            text="16:9 VODs & Local Videos  →  9:16 Subtitled Clips  •  TikTok • YouTube Shorts • Instagram Reels",
             text_color=TEXT_MUTED,
-            font=ctk.CTkFont(size=12),
+            font=ctk.CTkFont(size=11),
         ).grid(row=1, column=1, sticky="w")
 
+        # Live compact status pills + toolbar buttons
         right_wrap = ctk.CTkFrame(header, fg_color="transparent")
         right_wrap.grid(row=0, column=2, sticky="e")
+
+        self._llm_badge = ctk.CTkLabel(
+            right_wrap,
+            text="  ●  AI: Offline  ",
+            corner_radius=12,
+            height=28,
+            padx=10,
+            fg_color=th.STATUS_NEUTRAL_BG,
+            text_color=TEXT_MUTED,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            cursor="hand2",
+        )
+        self._llm_badge.grid(row=0, column=0, padx=(0, 6))
+        self._llm_badge.bind("<Button-1>", lambda _e: self._open_llm_settings())
+        attach_tooltip(self._llm_badge, "Active AI / LLM Engine for clip finding & social copy. Click to configure.")
+
+        self._header_platforms_pill = ctk.CTkLabel(
+            right_wrap,
+            text="  ●  0/3 Platforms  ",
+            corner_radius=12,
+            height=28,
+            padx=10,
+            fg_color=th.STATUS_NEUTRAL_BG,
+            text_color=TEXT_MUTED,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            cursor="hand2",
+        )
+        self._header_platforms_pill.grid(row=0, column=1, padx=(0, 6))
+        self._header_platforms_pill.bind("<Button-1>", lambda _e: self._open_publish_manager())
+        attach_tooltip(self._header_platforms_pill, "Connected publishing accounts (TikTok, YouTube Shorts, Instagram Reels). Click to manage.")
 
         self._status_badge = ctk.CTkLabel(
             right_wrap,
             text="  ●  Idle  ",
-            corner_radius=14,
-            height=30,
-            padx=12,
-            font=ctk.CTkFont(size=12, weight="bold"),
+            corner_radius=12,
+            height=28,
+            padx=10,
+            font=ctk.CTkFont(size=11, weight="bold"),
         )
-        self._status_badge.grid(row=0, column=0, padx=(0, 10))
+        self._status_badge.grid(row=0, column=2, padx=(0, 8))
+
+        pub_mgr_btn = ctk.CTkButton(
+            right_wrap,
+            text="Publish Manager",
+            width=124,
+            height=30,
+            fg_color=BTN_SECONDARY,
+            hover_color=BTN_SECONDARY_HOVER,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._open_publish_manager,
+        )
+        pub_mgr_btn.grid(row=0, column=3, padx=(0, 6))
+
+        llm_btn = ctk.CTkButton(
+            right_wrap,
+            text="AI / LLM",
+            width=82,
+            height=30,
+            fg_color=BTN_SECONDARY,
+            hover_color=BTN_SECONDARY_HOVER,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._open_llm_settings,
+        )
+        llm_btn.grid(row=0, column=4, padx=(0, 6))
 
         self._clear_cache_btn = ctk.CTkButton(
             right_wrap,
             text="Clear Cache",
-            width=118,
-            height=34,
+            width=96,
+            height=30,
             fg_color=BTN_SECONDARY,
             hover_color=BTN_SECONDARY_HOVER,
             border_width=1,
             border_color=BORDER_INPUT,
-            font=ctk.CTkFont(size=13, weight="bold"),
+            font=ctk.CTkFont(size=12),
             command=self._clear_cache,
         )
-        self._clear_cache_btn.grid(row=0, column=1, padx=(0, 8))
+        self._clear_cache_btn.grid(row=0, column=5, padx=(0, 6))
         self._action_buttons.append(self._clear_cache_btn)
+        attach_tooltip(self._clear_cache_btn, "Clean cached workspace media while preserving output/, auth tokens, queues, and API keys.")
 
         ctk.CTkButton(
             right_wrap,
-            text="Open Output Folder",
-            width=158,
-            height=34,
+            text="Output Folder",
+            width=108,
+            height=30,
             fg_color=BTN_SECONDARY,
             hover_color=BTN_SECONDARY_HOVER,
             border_width=1,
             border_color=BORDER_INPUT,
-            font=ctk.CTkFont(size=13, weight="bold"),
+            font=ctk.CTkFont(size=12),
             command=self._open_output_folder,
-        ).grid(row=0, column=2)
+        ).grid(row=0, column=6)
 
     def _build_input_card(self) -> None:
         card = ctk.CTkFrame(
-            self, fg_color=BG_CARD, corner_radius=12, border_width=1, border_color=BORDER_SUBTLE
+            self, fg_color=BG_CARD, corner_radius=th.CARD_RADIUS, border_width=1, border_color=BORDER_SUBTLE
         )
-        card.grid(row=1, column=0, sticky="ew", padx=18, pady=6)
+        card.grid(row=1, column=0, sticky="ew", padx=16, pady=4)
         card.grid_columnconfigure(0, weight=1)
 
         top_row = ctk.CTkFrame(card, fg_color="transparent")
-        top_row.grid(row=0, column=0, columnspan=2, sticky="ew", padx=14, pady=(10, 4))
+        top_row.grid(row=0, column=0, columnspan=2, sticky="ew", padx=14, pady=(8, 4))
         top_row.grid_columnconfigure(1, weight=1)
 
         ctk.CTkLabel(
             top_row,
-            text="VIDEO SOURCE QUEUE",
+            text="SOURCE",
             text_color=TEXT_MUTED,
             font=ctk.CTkFont(size=11, weight="bold"),
         ).grid(row=0, column=0, sticky="w")
@@ -4290,16 +4397,16 @@ class AutoClipperApp(ctk.CTk):
 
         self._url_textbox = ctk.CTkTextbox(
             card,
-            height=86,
+            height=68,
             fg_color=BG_INPUT,
             border_width=1,
             border_color=BORDER_INPUT,
             text_color=TEXT_PRIMARY,
-            corner_radius=8,
+            corner_radius=th.INPUT_RADIUS,
             wrap="none",
-            font=ctk.CTkFont(size=13),
+            font=ctk.CTkFont(size=12),
         )
-        self._url_textbox.grid(row=1, column=0, sticky="ew", padx=(14, 10), pady=(0, 12))
+        self._url_textbox.grid(row=1, column=0, sticky="ew", padx=(14, 10), pady=(0, 10))
 
         inner_tb = getattr(self._url_textbox, "_textbox", self._url_textbox)
         inner_tb.bind("<FocusIn>", self._on_queue_focus_in)
@@ -4357,6 +4464,10 @@ class AutoClipperApp(ctk.CTk):
             font=ctk.CTkFont(size=13),
         )
         self._force_checkbox.grid(row=1, column=0, sticky="w", padx=2)
+        attach_tooltip(
+            self._force_checkbox,
+            "Re-run cached steps (re-download, re-transcribe, or regenerate clips.json even if files already exist).",
+        )
 
         self._show_queue_placeholder()
         self._update_queue_counter()
@@ -4469,76 +4580,87 @@ class AutoClipperApp(ctk.CTk):
 
     def _build_settings_card(self, model_choices: list[str], default_max_clips: int = 8) -> None:
         card = ctk.CTkFrame(
-            self, fg_color=BG_CARD, corner_radius=12, border_width=1, border_color=BORDER_SUBTLE
+            self, fg_color=BG_CARD, corner_radius=th.CARD_RADIUS, border_width=1, border_color=BORDER_SUBTLE
         )
-        card.grid(row=2, column=0, sticky="ew", padx=18, pady=6)
-        for col in range(4):
-            card.grid_columnconfigure(col, weight=1, uniform="settings")
+        card.grid(row=2, column=0, sticky="ew", padx=16, pady=4)
+        card.grid_columnconfigure(0, weight=1)
 
         hdr = ctk.CTkFrame(card, fg_color="transparent")
-        hdr.grid(row=0, column=0, columnspan=4, sticky="ew", padx=14, pady=(10, 4))
-        hdr.grid_columnconfigure(0, weight=1)
+        hdr.grid(row=0, column=0, sticky="ew", padx=14, pady=(8, 4))
+        hdr.grid_columnconfigure(1, weight=1)
 
         ctk.CTkLabel(
             hdr,
-            text="PIPELINE & REFRAMING SETTINGS",
+            text="PIPELINE & REFRAMING",
             text_color=TEXT_MUTED,
             font=ctk.CTkFont(size=11, weight="bold"),
         ).grid(row=0, column=0, sticky="w")
 
-        self._llm_badge = ctk.CTkLabel(
+        self._settings_summary_lbl = ctk.CTkLabel(
             hdr,
-            text="  ●  AI: Local / Offline  ",
-            corner_radius=10,
-            height=24,
-            padx=8,
-            fg_color="#232938",
-            text_color=TEXT_MUTED,
-            font=ctk.CTkFont(size=11, weight="bold"),
+            text="",
+            text_color=TEXT_DIM,
+            font=ctk.CTkFont(size=11),
         )
-        self._llm_badge.grid(row=0, column=1, sticky="e", padx=(0, 8))
+        self._settings_summary_lbl.grid(row=0, column=1, sticky="w", padx=(12, 8))
 
-        ctk.CTkButton(
+        self._toggle_settings_btn = ctk.CTkButton(
             hdr,
-            text="AI / LLM Setup",
-            width=124,
-            height=26,
+            text="▾ Compact",
+            width=84,
+            height=24,
             fg_color=BTN_SECONDARY,
             hover_color=BTN_SECONDARY_HOVER,
             border_width=1,
             border_color=BORDER_INPUT,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            command=self._open_llm_settings,
-        ).grid(row=0, column=2, sticky="e")
+            font=ctk.CTkFont(size=11),
+            command=self._toggle_settings_body,
+        )
+        self._toggle_settings_btn.grid(row=0, column=2, sticky="e")
+        attach_tooltip(self._toggle_settings_btn, "Collapse settings to maximize Live Pipeline Output height on smaller screens.")
+
+        body = ctk.CTkFrame(card, fg_color="transparent")
+        body.grid(row=1, column=0, sticky="ew", padx=0, pady=0)
+        for col in range(4):
+            body.grid_columnconfigure(col, weight=1, uniform="settings")
+        self._settings_body = body
 
         # Row 1: Layout | Split Preset | Clip Mode | Whisper Model
-        self._make_dropdown(
-            card,
-            row=1,
+        layout_menu = self._make_dropdown(
+            body,
+            row=0,
             col=0,
             label="Reframing Layout",
             variable=self.layout_var,
             values=LAYOUT_OPTIONS,
         )
+        attach_tooltip(
+            layout_menu,
+            "smart_split: auto-detects fullscreen facecam vs corner webcam + content shots.\nsmart_face: dynamic face tracking.\nsplit/blur_bg/center: fast pure-FFmpeg layouts.",
+        )
         self._make_dropdown(
-            card,
-            row=1,
+            body,
+            row=0,
             col=1,
             label="Split Preset",
             variable=self.split_preset_var,
             values=SPLIT_PRESET_OPTIONS,
         )
-        self._make_dropdown(
-            card,
-            row=1,
+        mode_menu = self._make_dropdown(
+            body,
+            row=0,
             col=2,
             label="Clip Mode",
             variable=self.mode_var,
             values=MODE_OPTIONS,
         )
+        attach_tooltip(
+            mode_menu,
+            "auto: fast local audio+text detector.\nhybrid: auto + AI titles/copy.\nllm: semantic Cloud/Local LLM clip selection (falls back to auto).",
+        )
         self._make_dropdown(
-            card,
-            row=1,
+            body,
+            row=0,
             col=3,
             label="Whisper Model (config.json)",
             variable=self.whisper_model_var,
@@ -4548,8 +4670,8 @@ class AutoClipperApp(ctk.CTk):
 
         # Row 2: Clip Count Mode | Max/Fixed Clips | Min Quality (colspan=2)
         self._make_dropdown(
-            card,
-            row=2,
+            body,
+            row=1,
             col=0,
             label="Clip Count Mode",
             variable=self.count_mode_label_var,
@@ -4557,46 +4679,46 @@ class AutoClipperApp(ctk.CTk):
             command=self._on_count_mode_change,
         )
         self._max_clips_entry, self._max_clips_label = self._make_labeled_entry(
-            card,
-            row=2,
+            body,
+            row=1,
             col=1,
             label="Max Clips",
             variable=self.max_clips_var,
             placeholder=str(default_max_clips),
         )
-        self._build_min_quality_cell(card, row=2, col=2, colspan=2)
+        self._build_min_quality_cell(body, row=1, col=2, colspan=2)
 
         # Row 3: Language | Only Clips (--only)
         self._make_dropdown(
-            card,
-            row=3,
+            body,
+            row=2,
             col=0,
             label="Language",
             variable=self.lang_var,
             values=LANGUAGE_OPTIONS,
-            bottom_pad=6,
+            bottom_pad=4,
         )
         self._make_entry(
-            card,
-            row=3,
+            body,
+            row=2,
             col=1,
             colspan=3,
             label="Only Clips (--only, optional)",
             variable=self.only_var,
             placeholder="Leave empty for all, or e.g. 1,2 or 2-4",
-            bottom_pad=6,
+            bottom_pad=4,
         )
 
         # Row 4: Broadcast Audio Mastering toggles
-        audio_row = ctk.CTkFrame(card, fg_color="transparent")
-        audio_row.grid(row=4, column=0, columnspan=4, sticky="ew", padx=14, pady=(2, 10))
+        audio_row = ctk.CTkFrame(body, fg_color="transparent")
+        audio_row.grid(row=3, column=0, columnspan=4, sticky="ew", padx=14, pady=(2, 8))
         ctk.CTkLabel(
             audio_row,
             text="AUDIO MASTERING:",
             text_color=TEXT_MUTED,
             font=ctk.CTkFont(size=11, weight="bold"),
         ).grid(row=0, column=0, sticky="w", padx=(0, 12))
-        ctk.CTkCheckBox(
+        cb_norm = ctk.CTkCheckBox(
             audio_row,
             text="Normalize Audio (-14 LUFS, 2-pass loudnorm)",
             variable=self.normalize_audio_var,
@@ -4607,8 +4729,10 @@ class AutoClipperApp(ctk.CTk):
             hover_color=BTN_TEAL_HOVER,
             text_color=TEXT_PRIMARY,
             font=ctk.CTkFont(size=12),
-        ).grid(row=0, column=1, sticky="w", padx=(0, 20))
-        ctk.CTkCheckBox(
+        )
+        cb_norm.grid(row=0, column=1, sticky="w", padx=(0, 20))
+        attach_tooltip(cb_norm, "Applies gentle 75 Hz high-pass filter + 2-pass EBU R128 loudness normalization to -14 LUFS (-1.5 dBTP).")
+        cb_sil = ctk.CTkCheckBox(
             audio_row,
             text="Cut Dead Silences (frame-accurate jump-cut)",
             variable=self.cut_silences_var,
@@ -4619,8 +4743,23 @@ class AutoClipperApp(ctk.CTk):
             hover_color=BTN_REVIEW_HOVER,
             text_color=TEXT_PRIMARY,
             font=ctk.CTkFont(size=12),
-        ).grid(row=0, column=2, sticky="w")
+        )
+        cb_sil.grid(row=0, column=2, sticky="w")
+        attach_tooltip(cb_sil, "Removes awkward internal dead silences while keeping video, audio, and .ass word subtitles strictly synced.")
         self._sync_count_mode_ui()
+
+    def _toggle_settings_body(self) -> None:
+        self._settings_collapsed = not self._settings_collapsed
+        if self._settings_collapsed:
+            self._settings_body.grid_remove()
+            self._toggle_settings_btn.configure(text="▸ Expand")
+            self._settings_summary_lbl.configure(
+                text=f"{self.layout_var.get()}  •  mode={self.mode_var.get()}  •  whisper={self.whisper_model_var.get()}  •  max={self.max_clips_var.get()}"
+            )
+        else:
+            self._settings_body.grid(row=1, column=0, sticky="ew", padx=0, pady=0)
+            self._toggle_settings_btn.configure(text="▾ Compact")
+            self._settings_summary_lbl.configure(text="")
 
     def _current_count_mode(self) -> str:
         return COUNT_MODE_BY_LABEL.get(self.count_mode_label_var.get(), "auto")
@@ -4827,65 +4966,89 @@ class AutoClipperApp(ctk.CTk):
         return entry
 
     def _build_tiktok_card(self) -> None:
+        """Multi-Platform Auto-Publish bar (TikTok, YouTube Shorts, Instagram Reels) + Background Scheduler pill."""
         card = ctk.CTkFrame(
-            self, fg_color=BG_CARD, corner_radius=12, border_width=1, border_color=BORDER_SUBTLE
+            self, fg_color=BG_CARD, corner_radius=th.CARD_RADIUS, border_width=1, border_color=BORDER_SUBTLE
         )
-        card.grid(row=3, column=0, sticky="ew", padx=18, pady=6)
-        card.grid_columnconfigure(2, weight=1)
+        card.grid(row=3, column=0, sticky="ew", padx=16, pady=4)
+        card.grid_columnconfigure(0, weight=1)
 
-        left = ctk.CTkFrame(card, fg_color="transparent")
-        left.grid(row=0, column=0, sticky="w", padx=(14, 10), pady=10)
+        # Header row: micro-header + clickable Background Scheduler / Queue pill
+        hdr = ctk.CTkFrame(card, fg_color="transparent")
+        hdr.grid(row=0, column=0, sticky="ew", padx=14, pady=(8, 4))
+        hdr.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
-            left,
-            text="TIKTOK AUTO-POST",
+            hdr,
+            text="AUTO-PUBLISH",
             text_color=TEXT_MUTED,
             font=ctk.CTkFont(size=11, weight="bold"),
-        ).grid(row=0, column=0, sticky="w", padx=(0, 10))
+        ).grid(row=0, column=0, sticky="w")
 
-        self._tiktok_badge = ctk.CTkLabel(
-            left,
-            text="  ●  Not connected  ",
-            corner_radius=12,
-            height=26,
-            padx=10,
-            font=ctk.CTkFont(size=12, weight="bold"),
-        )
-        self._tiktok_badge.grid(row=0, column=1, sticky="w")
-
-        self._connect_tiktok_btn = ctk.CTkButton(
-            left,
-            text="Connect TikTok",
-            width=126,
-            height=30,
-            fg_color=BTN_PINK,
-            hover_color=BTN_PINK_HOVER,
-            font=ctk.CTkFont(size=12, weight="bold"),
-            command=self.start_tiktok_connect,
-        )
-        self._connect_tiktok_btn.grid(row=0, column=2, padx=(10, 0))
-        self._action_buttons.append(self._connect_tiktok_btn)
-
-        self._tiktok_setup_btn = ctk.CTkButton(
-            card,
-            text="TikTok Queue & Setup",
-            width=182,
-            height=34,
-            fg_color=BTN_SECONDARY,
+        self._scheduler_pill = ctk.CTkButton(
+            hdr,
+            text="⏱ Queue: 0 pending • Timer: Off",
+            height=24,
+            corner_radius=10,
+            fg_color=th.STATUS_NEUTRAL_BG,
             hover_color=BTN_SECONDARY_HOVER,
-            border_width=1,
-            border_color=BORDER_INPUT,
-            font=ctk.CTkFont(size=13),
-            command=self._open_tiktok_manager,
+            text_color=TEXT_MUTED,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=lambda: self._open_publish_manager(initial_tab="Clips & Queue"),
         )
-        self._tiktok_setup_btn.grid(row=0, column=1, padx=6, pady=10)
+        self._scheduler_pill.grid(row=0, column=1, sticky="e")
+        attach_tooltip(
+            self._scheduler_pill,
+            "Unified background queue & systemd timer status (TikTok + YouTube + Instagram). Click to inspect/manage queue.",
+        )
 
-        mid = ctk.CTkFrame(card, fg_color="transparent")
-        mid.grid(row=0, column=2, sticky="w", padx=10, pady=10)
+        # Controls row: Platform toggles + live status dots | Interval + Auto-post | Action buttons
+        bar = ctk.CTkFrame(card, fg_color="transparent")
+        bar.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 10))
+        bar.grid_columnconfigure(1, weight=1)
+
+        plats_wrap = ctk.CTkFrame(bar, fg_color=BG_INPUT, corner_radius=8, border_width=1, border_color=BORDER_SUBTLE)
+        plats_wrap.grid(row=0, column=0, sticky="w", padx=(0, 10))
+
+        plat_defs = [
+            ("tiktok", "TikTok", self.plat_tiktok_var, COLOR_TIKTOK, COLOR_TIKTOK_HOVER),
+            ("youtube", "YouTube Shorts", self.plat_youtube_var, COLOR_YOUTUBE, COLOR_YOUTUBE_HOVER),
+            ("instagram", "Instagram Reels", self.plat_instagram_var, COLOR_INSTAGRAM, COLOR_INSTAGRAM_HOVER),
+        ]
+        for idx, (pkey, plabel, pvar, pfg, phov) in enumerate(plat_defs):
+            pcell = ctk.CTkFrame(plats_wrap, fg_color="transparent")
+            pcell.grid(row=0, column=idx, padx=(10 if idx == 0 else 6, 10 if idx == 2 else 6), pady=5)
+            ctk.CTkCheckBox(
+                pcell,
+                text=plabel,
+                variable=pvar,
+                checkbox_width=18,
+                checkbox_height=18,
+                border_color=BORDER_INPUT,
+                fg_color=pfg,
+                hover_color=phov,
+                text_color=TEXT_PRIMARY,
+                font=ctk.CTkFont(size=12, weight="bold"),
+            ).grid(row=0, column=0, padx=(0, 4))
+            dot = ctk.CTkLabel(
+                pcell,
+                text="●",
+                text_color=TEXT_DIM,
+                font=ctk.CTkFont(size=13, weight="bold"),
+                cursor="hand2",
+            )
+            dot.grid(row=0, column=1)
+            tab_map = {"tiktok": "TikTok", "youtube": "YouTube Shorts", "instagram": "Instagram Reels"}
+            dot.bind("<Button-1>", lambda _e, t=tab_map[pkey]: self._open_publish_manager(initial_tab=t))
+            self._plat_dot_labels[pkey] = dot
+            self._plat_tooltips[pkey] = attach_tooltip(dot, f"{plabel}: checking status...")
+
+        mid = ctk.CTkFrame(bar, fg_color="transparent")
+        mid.grid(row=0, column=1, sticky="w", padx=4)
 
         ctk.CTkLabel(
             mid,
-            text="Publish Every:",
+            text="Every:",
             text_color=TEXT_MUTED,
             font=ctk.CTkFont(size=12),
         ).grid(row=0, column=0, padx=(0, 6))
@@ -4894,19 +5057,19 @@ class AutoClipperApp(ctk.CTk):
             mid,
             variable=self.publish_every_var,
             values=PUBLISH_INTERVAL_OPTIONS,
-            width=148,
-            height=34,
+            width=126,
+            height=32,
             fg_color=BG_INPUT,
             border_color=BORDER_INPUT,
             button_color=BTN_SECONDARY,
             button_hover_color=BTN_SECONDARY_HOVER,
             dropdown_fg_color=BG_CARD,
             text_color=TEXT_PRIMARY,
-            font=ctk.CTkFont(size=13),
+            font=ctk.CTkFont(size=12),
         )
-        self._publish_every_combo.grid(row=0, column=1, padx=(0, 14))
+        self._publish_every_combo.grid(row=0, column=1, padx=(0, 12))
 
-        ctk.CTkCheckBox(
+        cb_auto = ctk.CTkCheckBox(
             mid,
             text="Auto-post after Render",
             variable=self.auto_post_tiktok_var,
@@ -4917,68 +5080,72 @@ class AutoClipperApp(ctk.CTk):
             hover_color=BTN_PINK_HOVER,
             text_color=TEXT_PRIMARY,
             font=ctk.CTkFont(size=12),
-        ).grid(row=0, column=2)
-
-        dry_btn = ctk.CTkButton(
-            card,
-            text="Preview Schedule",
-            width=136,
-            height=34,
-            fg_color=BTN_SECONDARY,
-            hover_color=BTN_SECONDARY_HOVER,
-            border_width=1,
-            border_color=BORDER_INPUT,
-            font=ctk.CTkFont(size=12),
-            command=self._start_tiktok_dry_run,
         )
-        dry_btn.grid(row=0, column=3, padx=6, pady=10)
-        self._action_buttons.append(dry_btn)
+        cb_auto.grid(row=0, column=2)
+        attach_tooltip(cb_auto, "Automatically publish/enqueue to the checked platform(s) right after Render finishes.")
 
-        pub_btn = ctk.CTkButton(
-            card,
-            text="▲  Publish to TikTok",
-            width=164,
-            height=34,
-            fg_color=BTN_PINK,
-            hover_color=BTN_PINK_HOVER,
-            font=ctk.CTkFont(size=13, weight="bold"),
-            command=lambda: self._start_step("publish"),
-        )
-        pub_btn.grid(row=0, column=4, padx=6, pady=10)
-        self._action_buttons.append(pub_btn)
+        btns = ctk.CTkFrame(bar, fg_color="transparent")
+        btns.grid(row=0, column=2, sticky="e")
 
-        multi_btn = ctk.CTkButton(
-            card,
-            text="YT / IG Publish",
-            width=126,
-            height=34,
+        ctk.CTkButton(
+            btns,
+            text="Publish Manager",
+            width=128,
+            height=32,
             fg_color=BTN_SECONDARY,
             hover_color=BTN_SECONDARY_HOVER,
             border_width=1,
             border_color=BORDER_INPUT,
             font=ctk.CTkFont(size=12, weight="bold"),
             command=self._open_publish_manager,
+        ).grid(row=0, column=0, padx=(0, 6))
+
+        dry_btn = ctk.CTkButton(
+            btns,
+            text="Dry-Run Preview",
+            width=126,
+            height=32,
+            fg_color=BTN_SECONDARY,
+            hover_color=BTN_SECONDARY_HOVER,
+            border_width=1,
+            border_color=BORDER_INPUT,
+            font=ctk.CTkFont(size=12),
+            command=self._start_publish_dry_run,
         )
-        multi_btn.grid(row=0, column=5, padx=(0, 14), pady=10)
+        dry_btn.grid(row=0, column=1, padx=(0, 6))
+        self._action_buttons.append(dry_btn)
+
+        pub_btn = ctk.CTkButton(
+            btns,
+            text="▲  Publish / Enqueue",
+            width=162,
+            height=32,
+            fg_color=BTN_PINK,
+            hover_color=BTN_PINK_HOVER,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=lambda: self._start_step("publish"),
+        )
+        pub_btn.grid(row=0, column=2)
+        self._action_buttons.append(pub_btn)
 
     def _build_actions_and_console(self) -> None:
         container = ctk.CTkFrame(
-            self, fg_color=BG_CARD, corner_radius=12, border_width=1, border_color=BORDER_SUBTLE
+            self, fg_color=BG_CARD, corner_radius=th.CARD_RADIUS, border_width=1, border_color=BORDER_SUBTLE
         )
-        container.grid(row=4, column=0, sticky="nsew", padx=18, pady=(6, 16))
+        container.grid(row=4, column=0, sticky="nsew", padx=16, pady=(4, 14))
         container.grid_columnconfigure(0, weight=1)
-        container.grid_rowconfigure(4, weight=1)
+        container.grid_rowconfigure(5, weight=1)
 
         # Action buttons bar
         actions = ctk.CTkFrame(container, fg_color="transparent")
-        actions.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 4))
+        actions.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 4))
         for col in range(8):
             actions.grid_columnconfigure(col, weight=2 if col in (0, 4) else 1)
 
         run_all_btn = ctk.CTkButton(
             actions,
             text="▶  Run Full Pipeline",
-            height=40,
+            height=38,
             fg_color=BTN_PRIMARY,
             hover_color=BTN_PRIMARY_HOVER,
             font=ctk.CTkFont(size=14, weight="bold"),
@@ -4996,12 +5163,12 @@ class AutoClipperApp(ctk.CTk):
             btn = ctk.CTkButton(
                 actions,
                 text=label,
-                height=40,
+                height=38,
                 fg_color=BTN_SECONDARY,
                 hover_color=BTN_SECONDARY_HOVER,
                 border_width=1,
                 border_color=BORDER_INPUT,
-                font=ctk.CTkFont(size=13),
+                font=ctk.CTkFont(size=12),
                 command=lambda s=step_name: self._start_step(s),
             )
             btn.grid(row=0, column=idx, sticky="ew", padx=3)
@@ -5010,10 +5177,10 @@ class AutoClipperApp(ctk.CTk):
         review_btn = ctk.CTkButton(
             actions,
             text="✎  Review & Edit Clips",
-            height=40,
+            height=38,
             fg_color=BTN_REVIEW,
             hover_color=BTN_REVIEW_HOVER,
-            font=ctk.CTkFont(size=13, weight="bold"),
+            font=ctk.CTkFont(size=12, weight="bold"),
             command=lambda: self._open_clip_review(continue_pipeline=False),
         )
         review_btn.grid(row=0, column=4, sticky="ew", padx=5)
@@ -5022,12 +5189,12 @@ class AutoClipperApp(ctk.CTk):
         render_btn = ctk.CTkButton(
             actions,
             text="Render",
-            height=40,
+            height=38,
             fg_color=BTN_SECONDARY,
             hover_color=BTN_SECONDARY_HOVER,
             border_width=1,
             border_color=BORDER_INPUT,
-            font=ctk.CTkFont(size=13),
+            font=ctk.CTkFont(size=12),
             command=lambda: self._start_step("render"),
         )
         render_btn.grid(row=0, column=5, sticky="ew", padx=3)
@@ -5036,22 +5203,22 @@ class AutoClipperApp(ctk.CTk):
         preview_btn = ctk.CTkButton(
             actions,
             text="Preview Split",
-            height=40,
+            height=38,
             fg_color=BTN_TEAL,
             hover_color=BTN_TEAL_HOVER,
-            font=ctk.CTkFont(size=13, weight="bold"),
+            font=ctk.CTkFont(size=12, weight="bold"),
             command=self._start_preview_split,
         )
-        preview_btn.grid(row=0, column=6, sticky="ew", padx=(6, 4))
+        preview_btn.grid(row=0, column=6, sticky="ew", padx=(5, 4))
         self._action_buttons.append(preview_btn)
 
         self._stop_btn = ctk.CTkButton(
             actions,
-            text="■  Stop / Cancel",
-            height=40,
+            text="■  Stop",
+            height=38,
             fg_color=BTN_DANGER,
             hover_color=BTN_DANGER_HOVER,
-            font=ctk.CTkFont(size=13, weight="bold"),
+            font=ctk.CTkFont(size=12, weight="bold"),
             state="disabled",
             command=self._stop_process,
         )
@@ -5059,40 +5226,69 @@ class AutoClipperApp(ctk.CTk):
 
         # Review gate option row right below Run Full Pipeline
         review_gate_bar = ctk.CTkFrame(container, fg_color="transparent")
-        review_gate_bar.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 6))
-        ctk.CTkCheckBox(
+        review_gate_bar.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 4))
+        cb_pause = ctk.CTkCheckBox(
             review_gate_bar,
             text="Pause for Review before Render (runs Download → Transcribe → Find, then opens Review Studio)",
             variable=self.pause_for_review_var,
-            checkbox_width=18,
-            checkbox_height=18,
+            checkbox_width=17,
+            checkbox_height=17,
             border_color=BORDER_INPUT,
             fg_color=BTN_REVIEW,
             hover_color=BTN_REVIEW_HOVER,
             text_color=TEXT_MUTED,
-            font=ctk.CTkFont(size=12),
-        ).grid(row=0, column=0, sticky="w")
+            font=ctk.CTkFont(size=11),
+        )
+        cb_pause.grid(row=0, column=0, sticky="w")
+        attach_tooltip(
+            cb_pause,
+            "Stops after Find Clips and opens the Review Studio so you can approve clips and fix Whisper subtitle typos before rendering.",
+        )
 
-        # Indeterminate progress bar
+        # Visual 5-step pipeline tracker
+        tracker = ctk.CTkFrame(
+            container, fg_color=BG_INPUT, corner_radius=8, border_width=1, border_color=BORDER_SUBTLE
+        )
+        tracker.grid(row=2, column=0, sticky="ew", padx=14, pady=(2, 6))
+        for idx, (skey, slabel) in enumerate(PIPELINE_STEP_SPECS):
+            col_pill = idx * 2
+            tracker.grid_columnconfigure(col_pill, weight=1)
+            pill = ctk.CTkLabel(
+                tracker,
+                text=slabel,
+                height=26,
+                corner_radius=6,
+                fg_color=th.STATUS_NEUTRAL_BG,
+                text_color=TEXT_DIM,
+                font=ctk.CTkFont(size=11, weight="bold"),
+            )
+            pill.grid(row=0, column=col_pill, sticky="ew", padx=5, pady=5)
+            self._step_pill_labels[skey] = pill
+            if idx < len(PIPELINE_STEP_SPECS) - 1:
+                ctk.CTkLabel(
+                    tracker, text="→", text_color=TEXT_DIM, font=ctk.CTkFont(size=12, weight="bold")
+                ).grid(row=0, column=col_pill + 1, padx=0)
+
+        # Progress bar
         self._progress_bar = ctk.CTkProgressBar(
             container,
-            height=8,
-            corner_radius=4,
+            height=6,
+            corner_radius=3,
             fg_color=BG_INPUT,
             progress_color=BTN_PRIMARY,
             mode="determinate",
         )
-        self._progress_bar.grid(row=2, column=0, sticky="ew", padx=14, pady=(2, 8))
+        self._progress_bar.grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 6))
         self._progress_bar.set(0.0)
 
         # Log console header
         log_bar = ctk.CTkFrame(container, fg_color="transparent")
-        log_bar.grid(row=3, column=0, sticky="ew", padx=14, pady=(2, 4))
+        log_bar.grid(row=4, column=0, sticky="ew", padx=14, pady=(0, 4))
         log_bar.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
             log_bar,
-            text="LIVE LOG CONSOLE",
+            text="LIVE PIPELINE OUTPUT",
             text_color=TEXT_MUTED,
             font=ctk.CTkFont(size=11, weight="bold"),
         ).grid(row=0, column=0, sticky="w")
@@ -5101,60 +5297,141 @@ class AutoClipperApp(ctk.CTk):
             log_bar,
             text="Auto-scroll",
             variable=self.autoscroll_var,
-            checkbox_width=18,
-            checkbox_height=18,
+            checkbox_width=17,
+            checkbox_height=17,
             border_color=BORDER_INPUT,
             fg_color=BTN_PRIMARY,
             hover_color=BTN_PRIMARY_HOVER,
             text_color=TEXT_MUTED,
-            font=ctk.CTkFont(size=12),
-        ).grid(row=0, column=1, padx=(0, 12))
+            font=ctk.CTkFont(size=11),
+        ).grid(row=0, column=1, padx=(0, 10))
 
         self._copy_log_btn = ctk.CTkButton(
             log_bar,
             text="Copy Log",
-            width=96,
-            height=28,
+            width=88,
+            height=26,
             fg_color=BTN_SECONDARY,
             hover_color=BTN_SECONDARY_HOVER,
             border_width=1,
             border_color=BORDER_INPUT,
-            font=ctk.CTkFont(size=12),
+            font=ctk.CTkFont(size=11),
             command=self._copy_log,
         )
-        self._copy_log_btn.grid(row=0, column=2, padx=(0, 8))
+        self._copy_log_btn.grid(row=0, column=2, padx=(0, 6))
 
         ctk.CTkButton(
             log_bar,
-            text="Clear Log",
-            width=96,
-            height=28,
+            text="Clear",
+            width=72,
+            height=26,
             fg_color=BTN_SECONDARY,
             hover_color=BTN_SECONDARY_HOVER,
             border_width=1,
             border_color=BORDER_INPUT,
-            font=ctk.CTkFont(size=12),
+            font=ctk.CTkFont(size=11),
             command=self._clear_log,
         ).grid(row=0, column=3)
 
-        # Scrollable console textbox
+        # Scrollable console textbox with subtle color tagging
         self._log_box = ctk.CTkTextbox(
             container,
             fg_color=BG_CONSOLE,
             border_width=1,
             border_color=BORDER_SUBTLE,
             text_color="#e2e8f0",
-            corner_radius=8,
+            corner_radius=th.INPUT_RADIUS,
             wrap="word",
             font=ctk.CTkFont(family="DejaVu Sans Mono", size=12),
             state="disabled",
         )
-        self._log_box.grid(row=4, column=0, sticky="nsew", padx=14, pady=(0, 14))
+        self._log_box.grid(row=5, column=0, sticky="nsew", padx=14, pady=(0, 12))
+        self._configure_log_tags()
 
         self._append_log(
             f"[gui] Auto-Clipper ready  (Python: {sys.executable})\n"
-            f"[gui] Select a video URL or local file and click 'Run Full Pipeline'.\n"
+            f"[gui] Paste a video URL or local file and click 'Run Full Pipeline'.\n"
         )
+
+    def _configure_log_tags(self) -> None:
+        inner = getattr(self._log_box, "_textbox", None)
+        if inner is None:
+            return
+        try:
+            inner.tag_configure("log_err", foreground=th.STATUS_ERROR_FG)
+            inner.tag_configure("log_warn", foreground=th.STATUS_WARNING_FG)
+            inner.tag_configure("log_ok", foreground=th.STATUS_SUCCESS_FG)
+            inner.tag_configure("log_cmd", foreground=th.STATUS_INFO_FG)
+            inner.tag_configure("log_hdr", foreground=TEXT_PRIMARY)
+        except tk.TclError:
+            pass
+
+    @staticmethod
+    def _classify_log_tag(line: str) -> str | None:
+        low = line.lower()
+        if line.startswith("[gui] $ "):
+            return "log_cmd"
+        if "==========" in line:
+            return "log_hdr"
+        if "failed" in low or "error:" in low or "traceback" in low or "exited with code" in low:
+            return "log_err"
+        if "warning:" in low or "skipping" in low or "falling back" in low or "retrying" in low:
+            return "log_warn"
+        if (
+            "completed successfully" in low
+            or "published " in low
+            or "preflight ok" in low
+            or "saved " in low
+            or "✓" in line
+        ):
+            return "log_ok"
+        return None
+
+    def _reset_pipeline_tracker(self) -> None:
+        self._active_pipeline_step = None
+        self._completed_pipeline_steps.clear()
+        for skey, slabel in PIPELINE_STEP_SPECS:
+            pill = self._step_pill_labels.get(skey)
+            if pill is not None:
+                pill.configure(text=slabel, fg_color=th.STATUS_NEUTRAL_BG, text_color=TEXT_DIM)
+
+    def _set_pipeline_step(self, step_key: str) -> None:
+        order = [k for k, _ in PIPELINE_STEP_SPECS]
+        if step_key not in order:
+            return
+        idx_new = order.index(step_key)
+        if self._active_pipeline_step and self._active_pipeline_step in order:
+            idx_old = order.index(self._active_pipeline_step)
+            if idx_new > idx_old:
+                for prev_k in order[:idx_new]:
+                    self._completed_pipeline_steps.add(prev_k)
+        self._active_pipeline_step = step_key
+        for skey, slabel in PIPELINE_STEP_SPECS:
+            pill = self._step_pill_labels.get(skey)
+            if pill is None:
+                continue
+            if skey == step_key:
+                pill.configure(text=f"● {slabel}", fg_color=th.STATUS_INFO_BG, text_color=th.STATUS_INFO_FG)
+            elif skey in self._completed_pipeline_steps:
+                pill.configure(text=f"✓ {slabel}", fg_color=th.STATUS_SUCCESS_BG, text_color=th.STATUS_SUCCESS_FG)
+            else:
+                pill.configure(text=slabel, fg_color=th.STATUS_NEUTRAL_BG, text_color=TEXT_DIM)
+
+    def _complete_pipeline_tracker(self, returncode: int) -> None:
+        if self._active_pipeline_step is None:
+            return
+        cur = self._active_pipeline_step
+        if returncode == 0:
+            self._completed_pipeline_steps.add(cur)
+            for skey, slabel in PIPELINE_STEP_SPECS:
+                pill = self._step_pill_labels.get(skey)
+                if pill is not None and skey in self._completed_pipeline_steps:
+                    pill.configure(text=f"✓ {slabel}", fg_color=th.STATUS_SUCCESS_BG, text_color=th.STATUS_SUCCESS_FG)
+        else:
+            slabel = dict(PIPELINE_STEP_SPECS).get(cur, cur)
+            pill = self._step_pill_labels.get(cur)
+            if pill is not None:
+                pill.configure(text=f"✕ {slabel}", fg_color=th.STATUS_ERROR_BG, text_color=th.STATUS_ERROR_FG)
 
     # ------------------------------------------------------------------ UI actions
     def _refresh_source_hint(self) -> None:
@@ -5177,37 +5454,132 @@ class AutoClipperApp(ctk.CTk):
         else:
             self._source_hint_label.configure(text="No cached source.mp4 yet")
 
-    def _refresh_tiktok_badge(self) -> None:
+    def get_selected_platforms(self) -> list[str]:
+        selected: list[str] = []
+        if self.plat_tiktok_var.get():
+            selected.append("tiktok")
+        if self.plat_youtube_var.get():
+            selected.append("youtube")
+        if self.plat_instagram_var.get():
+            selected.append("instagram")
+        return selected
+
+    def refresh_platform_statuses(self) -> None:
+        """Refresh TikTok / YouTube / Instagram status dots, header pills, and scheduler/queue counter."""
         ws = self._workspace_dir()
         cfg = self._load_config()
-        acc = tiktok.get_account_status(ws, cfg, verify_remote=False)
-        if acc is None:
-            self._tiktok_badge.configure(
-                text="  ●  Not connected  ", fg_color="#232938", text_color="#94a3b8"
-            )
-            self._connect_tiktok_btn.configure(text="Connect TikTok")
-        elif acc.refresh_expires_at > 0 and acc.refresh_expires_at <= time.time():
-            self._tiktok_badge.configure(
-                text=f"  ●  Expired: {acc.label}  ", fg_color="#78350f", text_color="#fbbf24"
-            )
-            self._connect_tiktok_btn.configure(text="Reconnect TikTok")
-        else:
-            self._tiktok_badge.configure(
-                text=f"  ●  Connected: {acc.label}  ", fg_color="#064e3b", text_color="#34d399"
-            )
-            self._connect_tiktok_btn.configure(text="Reconnect TikTok")
+        connected_count = 0
 
-        try:
-            qdata = scheduler.get_queue_snapshot(ws, cfg, output=self._output_dir())
-            pend_n = sum(
-                1 for e in qdata.get("schedule", []) if e.get("status") in ("pending", "uploading")
+        # 1. TikTok
+        tt_acc = tiktok.get_account_status(ws, cfg, verify_remote=False)
+        if tt_acc is None:
+            tt_color, tt_tip = th.TEXT_DIM, "TikTok: Not connected (click dot or Publish Manager to connect)"
+        elif tt_acc.refresh_expires_at > 0 and tt_acc.refresh_expires_at <= time.time():
+            tt_color, tt_tip = th.STATUS_WARNING, f"TikTok: {tt_acc.label} — refresh token expired (click to reconnect)"
+        else:
+            tt_color, tt_tip = th.STATUS_SUCCESS, f"TikTok: Connected as {tt_acc.label} ({cfg.get('tiktok', {}).get('post_mode', 'direct')})"
+            connected_count += 1
+        if "tiktok" in self._plat_dot_labels:
+            self._plat_dot_labels["tiktok"].configure(text_color=tt_color)
+            self._plat_tooltips["tiktok"].set_text(tt_tip)
+
+        # 2. YouTube Shorts
+        yt_acc = youtube_pub.get_account_status(ws, cfg, verify_remote=False)
+        if yt_acc is None:
+            yt_color, yt_tip = th.TEXT_DIM, "YouTube Shorts: Not connected (click dot or Publish Manager to connect)"
+        elif yt_acc.expires_at > 0 and yt_acc.expires_at <= time.time() and not (youtube_pub.load_auth(ws) or {}).get("refresh_token"):
+            yt_color, yt_tip = th.STATUS_WARNING, f"YouTube Shorts: {yt_acc.label} — token needs renewal"
+        else:
+            ycfg = youtube_pub.youtube_cfg(cfg)
+            yt_color, yt_tip = th.STATUS_SUCCESS, f"YouTube Shorts: Connected as {yt_acc.label} (privacy={ycfg.get('privacy_status', 'public')})"
+            connected_count += 1
+        if "youtube" in self._plat_dot_labels:
+            self._plat_dot_labels["youtube"].configure(text_color=yt_color)
+            self._plat_tooltips["youtube"].set_text(yt_tip)
+
+        # 3. Instagram Reels (amber if connected but hosting_mode=='none')
+        ig_acc = instagram_pub.get_account_status(ws, cfg, verify_remote=False)
+        if ig_acc is None:
+            ig_color, ig_tip = th.TEXT_DIM, "Instagram Reels: Not configured (click dot or Publish Manager to set up)"
+        elif ig_acc.hosting_mode == "none":
+            ig_color = th.STATUS_WARNING
+            ig_tip = f"Instagram Reels: {ig_acc.label} — configure Public HTTPS Hosting Bridge (S3/R2 or Custom URL) to publish"
+            connected_count += 1
+        else:
+            ig_color = th.STATUS_SUCCESS
+            ig_tip = f"Instagram Reels: Connected as {ig_acc.label} (hosting={ig_acc.hosting_mode})"
+            connected_count += 1
+        if "instagram" in self._plat_dot_labels:
+            self._plat_dot_labels["instagram"].configure(text_color=ig_color)
+            self._plat_tooltips["instagram"].set_text(ig_tip)
+
+        # Header connected platforms pill
+        if connected_count > 0:
+            self._header_platforms_pill.configure(
+                text=f"  ●  {connected_count}/3 Platforms  ",
+                fg_color=th.STATUS_SUCCESS_BG,
+                text_color=th.STATUS_SUCCESS_FG,
             )
-            if pend_n > 0:
-                self._tiktok_setup_btn.configure(text=f"TikTok Queue ({pend_n}) & Setup")
-            else:
-                self._tiktok_setup_btn.configure(text="TikTok Queue & Setup")
+        else:
+            self._header_platforms_pill.configure(
+                text="  ○  0/3 Platforms  ",
+                fg_color=th.STATUS_NEUTRAL_BG,
+                text_color=TEXT_MUTED,
+            )
+
+        # Background scheduler / unified queue pill
+        pend_total = 0
+        try:
+            q_tt = scheduler.get_queue_snapshot(ws, cfg, output=self._output_dir())
+            pend_total += sum(
+                1 for e in q_tt.get("schedule", []) if e.get("status") in ("pending", "uploading")
+            )
         except Exception:
-            self._tiktok_setup_btn.configure(text="TikTok Queue & Setup")
+            pass
+        try:
+            q_mp = publisher.get_multi_queue_snapshot(ws)
+            pend_total += sum(
+                1 for e in q_mp.get("schedule", []) if e.get("status") in ("pending", "uploading")
+            )
+        except Exception:
+            pass
+
+        def _apply_sched_pill(timer_active: bool) -> None:
+            if not self.winfo_exists():
+                return
+            t_str = "Timer: Active" if timer_active else "Timer: Off"
+            if timer_active or pend_total > 0:
+                self._scheduler_pill.configure(
+                    text=f"⏱ Queue: {pend_total} pending  •  {t_str}",
+                    fg_color=th.STATUS_SUCCESS_BG if timer_active else th.STATUS_INFO_BG,
+                    text_color=th.STATUS_SUCCESS_FG if timer_active else th.STATUS_INFO_FG,
+                )
+            else:
+                self._scheduler_pill.configure(
+                    text=f"⏱ Queue: 0 pending  •  {t_str}",
+                    fg_color=th.STATUS_NEUTRAL_BG,
+                    text_color=TEXT_MUTED,
+                )
+
+        # Render queue count immediately, then check systemd timer off-thread to avoid any UI stall
+        _apply_sched_pill(False)
+
+        def _check_timer_bg() -> None:
+            active = False
+            try:
+                active = bool(scheduler.get_systemd_scheduler_status().get("active", False))
+            except Exception:
+                active = False
+            try:
+                self.after(0, lambda: _apply_sched_pill(active))
+            except Exception:
+                pass
+
+        threading.Thread(target=_check_timer_bg, daemon=True).start()
+
+    def _refresh_tiktok_badge(self) -> None:
+        """Backward-compatible alias refreshing all platform status dots and queue counters."""
+        self.refresh_platform_statuses()
 
     def _open_tiktok_manager(self) -> None:
         if self._tiktok_window is not None and self._tiktok_window.winfo_exists():
@@ -5222,29 +5594,32 @@ class AutoClipperApp(ctk.CTk):
         label, configured = llm_client.summarize_provider_status(
             cfg, self._workspace_dir(), check_ollama=False
         )
+        short = label if len(label) <= 28 else f"{label[:25]}..."
         if configured:
             self._llm_badge.configure(
-                text=f"  ●  AI: {label}  ",
-                fg_color="#064e3b",
-                text_color="#34d399",
+                text=f"  ●  AI: {short}  ",
+                fg_color=th.STATUS_SUCCESS_BG,
+                text_color=th.STATUS_SUCCESS_FG,
             )
         else:
             self._llm_badge.configure(
-                text=f"  ●  AI: {label}  ",
-                fg_color="#232938",
+                text="  ○  AI: Offline  ",
+                fg_color=th.STATUS_NEUTRAL_BG,
                 text_color=TEXT_MUTED,
             )
 
-    def _open_publish_manager(self) -> None:
+    def _open_publish_manager(self, *, initial_tab: str | None = None) -> None:
         import publish_gui
 
         if self._publish_window is not None and self._publish_window.winfo_exists():
+            if initial_tab:
+                self._publish_window.select_tab(initial_tab)
             self._publish_window.refresh_state()
             self._publish_window.lift()
             self._publish_window.focus_force()
         else:
             self._publish_window = publish_gui.PublishManagerWindow(
-                self, config_path=CONFIG_PATH, main_script=MAIN_SCRIPT
+                self, config_path=CONFIG_PATH, main_script=MAIN_SCRIPT, initial_tab=initial_tab
             )
 
     def _open_llm_settings(self) -> None:
@@ -5328,12 +5703,16 @@ class AutoClipperApp(ctk.CTk):
         cmd = [sys.executable, "-u", str(MAIN_SCRIPT), *extra_flags, "--config", str(CONFIG_PATH)]
         self._launch_subprocess(cmd, is_preview=False)
 
-    def _start_tiktok_dry_run(self) -> None:
+    def _start_publish_dry_run(self) -> None:
         if self._proc is not None:
             return
-        cmd = self._build_command(step="publish", preview_split=False, dry_run_tiktok=True)
+        cmd = self._build_command(step="publish", preview_split=False, dry_run_publish=True)
         if cmd is not None:
             self._launch_subprocess(cmd, is_preview=False)
+
+    def _start_tiktok_dry_run(self) -> None:
+        """Backward-compatible dry-run entrypoint."""
+        self._start_publish_dry_run()
 
     def _browse_local_files(self) -> None:
         selected = filedialog.askopenfilenames(
@@ -5377,7 +5756,7 @@ class AutoClipperApp(ctk.CTk):
             (
                 f"Delete cached pipeline files in workspace/ ({len(entries)} item(s), {size_str})?\n\n"
                 "This removes cached source video, audio, transcript, clips, subtitles, and previews.\n"
-                "Output clips, TikTok account/queue files, and saved LLM API keys are preserved."
+                "Output clips, TikTok/YouTube/Instagram account & queue files, and saved LLM API keys are preserved."
             ),
             parent=self,
         )
@@ -5386,15 +5765,17 @@ class AutoClipperApp(ctk.CTk):
 
         removed, freed_bytes, errors = _clear_workspace_cache(ws)
         self._refresh_source_hint()
-        self._refresh_tiktok_badge()
+        self.refresh_platform_statuses()
         if self._tiktok_window is not None and self._tiktok_window.winfo_exists():
             self._tiktok_window.refresh_state()
+        if self._publish_window is not None and self._publish_window.winfo_exists():
+            self._publish_window.refresh_state()
         if self._review_window is not None and self._review_window.winfo_exists():
             self._review_window._close_immediately()
 
         self._append_log(
             f"[gui] Cleared workspace cache: removed {removed} item(s), freed {_format_bytes(freed_bytes)} "
-            "(TikTok auth/queue & LLM keys preserved).\n"
+            "(platform auth/queues & LLM keys preserved).\n"
         )
         for err in errors:
             self._append_log(f"[gui] warning: could not remove cache item {err}\n")
@@ -5456,6 +5837,7 @@ class AutoClipperApp(ctk.CTk):
         step: str | None = None,
         preview_split: bool = False,
         dry_run_tiktok: bool = False,
+        dry_run_publish: bool = False,
         stop_after_find: bool = False,
         force_override: bool | None = None,
         omit_urls: bool = False,
@@ -5488,20 +5870,36 @@ class AutoClipperApp(ctk.CTk):
                 self._set_status("Error")
                 return None
 
-        want_tiktok = not stop_after_find and (
+        is_dry_run = bool(dry_run_tiktok or dry_run_publish)
+        want_publish = not stop_after_find and (
             step == "publish"
-            or dry_run_tiktok
+            or is_dry_run
             or (step in ("all", "render") and self.auto_post_tiktok_var.get())
         )
+        selected_platforms = self.get_selected_platforms()
+        use_multi_platforms = bool(
+            want_publish
+            and (
+                dry_run_publish
+                or any(p != "tiktok" for p in selected_platforms)
+                or len(selected_platforms) > 1
+            )
+        )
         interval_raw = self.publish_every_var.get().strip()
-        if want_tiktok:
+        if want_publish:
+            if not selected_platforms:
+                self._append_log(
+                    "[gui] error: select at least one platform (TikTok, YouTube Shorts, or Instagram Reels) in Auto-Publish.\n"
+                )
+                self._set_status("Error")
+                return None
             try:
                 tiktok.parse_interval_minutes(interval_raw or "180")
             except ValueError as exc:
                 self._append_log(f"[gui] error: {exc}\n")
                 self._set_status("Error")
                 return None
-            if not dry_run_tiktok:
+            if not is_dry_run and "tiktok" in selected_platforms:
                 try:
                     tiktok.preflight_publish(self._workspace_dir(), self._load_config(), refresh=False)
                 except RuntimeError as exc:
@@ -5554,13 +5952,18 @@ class AutoClipperApp(ctk.CTk):
             if stop_after_find:
                 cmd.append("--stop-after-find")
 
-        if want_tiktok:
-            if step in ("all", "render") and self.auto_post_tiktok_var.get():
-                cmd.append("--post-tiktok")
+        if want_publish:
+            if use_multi_platforms:
+                cmd.extend(["--platforms", ",".join(selected_platforms)])
+                if is_dry_run:
+                    cmd.append("--dry-run-publish")
+            else:
+                if step in ("all", "render") and self.auto_post_tiktok_var.get():
+                    cmd.append("--post-tiktok")
+                if is_dry_run:
+                    cmd.append("--dry-run-tiktok")
             if interval_raw:
                 cmd.extend(["--publish-every", interval_raw.split()[0]])
-            if dry_run_tiktok:
-                cmd.append("--dry-run-tiktok")
 
         if only_raw:
             cmd.extend(["--only", only_raw])
@@ -5607,6 +6010,8 @@ class AutoClipperApp(ctk.CTk):
         self._is_review_pause_run = is_review_pause
         self._at_line_overwrite = False
         self._batch_log_tail = ""
+        if not is_preview:
+            self._reset_pipeline_tracker()
 
         pretty_cmd = " ".join(shlex.quote(part) for part in cmd)
         self._append_log(f"\n[gui] $ {pretty_cmd}\n")
@@ -5731,8 +6136,13 @@ class AutoClipperApp(ctk.CTk):
             if matches:
                 cur_idx, tot_idx = matches[-1]
                 self._set_status(f"Running ({cur_idx}/{tot_idx})...")
+            for m_step in STEP_PREFIX_RE.findall(combined_scan):
+                mapped = _PREFIX_TO_STEP.get(m_step.lower())
+                if mapped:
+                    self._set_pipeline_step(mapped)
             self._batch_log_tail = combined_scan[-96:]
 
+        inner_tb = getattr(self._log_box, "_textbox", None)
         self._log_box.configure(state="normal")
         for token in TOKEN_SPLIT_RE.split(text):
             if not token:
@@ -5746,7 +6156,11 @@ class AutoClipperApp(ctk.CTk):
                 if self._at_line_overwrite:
                     self._log_box.delete("end-1c linestart", "end-1c")
                     self._at_line_overwrite = False
-                self._log_box.insert("end", token)
+                tag = self._classify_log_tag(token)
+                if inner_tb is not None and tag is not None:
+                    inner_tb.insert("end", token, (tag,))
+                else:
+                    self._log_box.insert("end", token)
 
         # Keep console snappy even on multi-hour VOD downloads
         line_count = int(self._log_box.index("end-1c").split(".")[0])
@@ -5767,15 +6181,20 @@ class AutoClipperApp(ctk.CTk):
 
         self._set_running_ui(False)
         self._refresh_source_hint()
-        self._refresh_tiktok_badge()
+        self.refresh_platform_statuses()
         if self._tiktok_window is not None and self._tiktok_window.winfo_exists():
             self._tiktok_window.refresh_state()
+        if self._publish_window is not None and self._publish_window.winfo_exists():
+            self._publish_window.refresh_state()
 
         if was_cancelled:
             self._progress_bar.set(0.0)
             self._set_status("Idle")
             self._append_log("[gui] Process stopped.\n")
             return
+
+        if not was_preview:
+            self._complete_pipeline_tracker(returncode)
 
         if returncode == 0:
             self._progress_bar.set(1.0)

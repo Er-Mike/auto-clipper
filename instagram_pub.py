@@ -27,7 +27,21 @@ AUTH_FILENAME = "instagram_auth.json"
 
 GRAPH_BASE = "https://graph.facebook.com"
 DEFAULT_API_VERSION = "v22.0"
-HOSTING_MODES = ("none", "s3_r2", "public_url")
+HOSTING_MODES = ("none", "s3_r2", "public_url", "s3", "custom_url")
+_HOSTING_MODE_ALIASES = {
+    "s3": "s3_r2",
+    "r2": "s3_r2",
+    "s3_r2": "s3_r2",
+    "custom_url": "public_url",
+    "public_url": "public_url",
+    "none": "none",
+    "": "none",
+}
+
+
+def normalize_hosting_mode(raw: str | None) -> str:
+    val = str(raw or "none").strip().lower()
+    return _HOSTING_MODE_ALIASES.get(val, val)
 MAX_CAPTION_CHARS = 2200
 POLL_INTERVAL_SECONDS = 5.0
 POLL_TIMEOUT_SECONDS = 300.0
@@ -247,7 +261,7 @@ def get_account_status(workspace: Path, cfg: dict, *, verify_remote: bool = Fals
         username=username,
         name=name,
         token_expires_at=float(auth.get("token_expires_at") or 0.0),
-        hosting_mode=str(icfg.get("hosting_mode") or "none"),
+        hosting_mode=normalize_hosting_mode(icfg.get("hosting_mode")),
     )
 
 
@@ -478,20 +492,20 @@ def s3_delete_object(object_key: str, icfg: dict, auth: dict) -> bool:
 
 def resolve_public_video_url(mp4_path: Path, icfg: dict, auth: dict) -> tuple[str, str | None]:
     """Return (public_https_url, optional_s3_object_key_for_cleanup)."""
-    mode = str(icfg.get("hosting_mode") or "none").strip().lower()
+    mode = normalize_hosting_mode(icfg.get("hosting_mode"))
     if mode == "s3_r2":
         return s3_upload_file(mp4_path, icfg, auth)
     if mode == "public_url":
         base = str(icfg.get("public_base_url") or "").strip().rstrip("/")
         if not base.startswith("https://"):
             raise RuntimeError(
-                "[instagram] hosting_mode='public_url' requires instagram.public_base_url starting with https://"
+                "[instagram] hosting_mode='custom_url'/'public_url' requires instagram.public_base_url starting with https://"
             )
         return f"{base}/{urllib.parse.quote(mp4_path.name)}", None
     raise RuntimeError(
         "[instagram] Instagram Graph API requires a public HTTPS video URL to ingest Reels. "
-        "Set instagram.hosting_mode to 's3_r2' (recommended: Cloudflare R2 free tier or AWS S3) "
-        "or 'public_url' (if output/ is served over HTTPS)."
+        "Set instagram.hosting_mode to 's3_r2' / 's3' (recommended: Cloudflare R2 free tier or AWS S3) "
+        "or 'public_url' / 'custom_url' (if output/ is served over HTTPS)."
     )
 
 
@@ -576,7 +590,7 @@ def publish_single_video(
 
     caption = format_reels_caption(item)
     want_feed = bool(icfg.get("share_to_feed", True)) if share_to_feed is None else bool(share_to_feed)
-    hosting_mode = str(icfg.get("hosting_mode") or "none").strip().lower()
+    hosting_mode = normalize_hosting_mode(icfg.get("hosting_mode"))
 
     if dry_run:
         print(
