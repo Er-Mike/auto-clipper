@@ -1,0 +1,1280 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Auto-Clipper</title>
+  <link rel="icon" type="image/png" href="/favicon.png" />
+  <script>
+    // Apply saved theme immediately before first paint to prevent flash
+    try {
+      const savedTheme = localStorage.getItem("autoclipper_theme");
+      if (savedTheme === "dark" || savedTheme === "light") {
+        document.documentElement.setAttribute("data-theme", savedTheme);
+      }
+    } catch (_) {}
+  </script>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- ================================================================
+         Fixed Left Sidebar (220px) — 5 Studio Views + Status Card
+         ================================================================ -->
+    <aside class="sidebar" aria-label="Primary navigation">
+      <div class="brand">
+        <div class="brand-badge" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 20 20" fill="none">
+            <rect x="2.5" y="3.5" width="15" height="13" rx="3" stroke="currentColor" stroke-width="1.7"/>
+            <rect x="7.2" y="3.5" width="5.6" height="13" fill="currentColor" fill-opacity="0.26" stroke="currentColor" stroke-width="1.5"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-name">Auto-Clipper</span>
+          <span class="brand-sub">Vertical Clip Studio</span>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <button type="button" class="nav-item is-active" data-view="pipeline" aria-current="page">
+          <svg class="nav-icon" width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <rect x="2.5" y="3" width="13" height="3.5" rx="1.5" stroke="currentColor" stroke-width="1.5"/>
+            <rect x="2.5" y="9.5" width="8.5" height="5.5" rx="1.5" stroke="currentColor" stroke-width="1.5"/>
+            <circle cx="13.8" cy="12.2" r="2" stroke="currentColor" stroke-width="1.5"/>
+          </svg>
+          <span class="nav-label">Pipeline</span>
+        </button>
+
+        <button type="button" class="nav-item" data-view="review">
+          <svg class="nav-icon" width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <path d="M3 4.5h12M3 9h7.5M3 13.5h9.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+            <path d="M12.5 10.5l2.5 2.5-2.5 2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span class="nav-label">Review</span>
+          <span class="nav-badge mono" id="nav-badge-review" hidden>0</span>
+        </button>
+
+        <button type="button" class="nav-item" data-view="clips">
+          <svg class="nav-icon" width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <rect x="4" y="2.2" width="10" height="13.6" rx="2.2" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M7.6 6.8L11.2 9l-3.6 2.2V6.8Z" fill="currentColor"/>
+          </svg>
+          <span class="nav-label">Clips</span>
+          <span class="nav-badge mono" id="nav-badge-clips" hidden>0</span>
+        </button>
+
+        <button type="button" class="nav-item" data-view="publish">
+          <svg class="nav-icon" width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <path d="M9 13V4M5.5 7.3L9 3.8l3.5 3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M3.5 14.5h11" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+          <span class="nav-label">Publish</span>
+          <span class="nav-badge mono" id="nav-badge-publish" hidden>0</span>
+        </button>
+
+        <button type="button" class="nav-item" data-view="settings">
+          <svg class="nav-icon" width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <circle cx="9" cy="9" r="2.4" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M9 2.4v1.8M9 13.8v1.8M2.4 9h1.8M13.8 9h1.8M4.3 4.3l1.3 1.3M12.4 12.4l1.3 1.3M13.7 4.3l-1.3 1.3M5.6 12.4l-1.3 1.3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+          <span class="nav-label">Settings</span>
+        </button>
+      </nav>
+
+      <!-- Anchored Bottom Status Card -->
+      <div class="sidebar-status-card">
+        <div class="sidebar-status-top">
+          <div class="status-pill" id="sidebar-status-pill">
+            <span class="status-dot" id="sidebar-status-dot"></span>
+            <span id="sidebar-status-text">Idle</span>
+          </div>
+          <button type="button" class="btn btn-stop btn-xs" id="sidebar-stop-btn" hidden>Stop</button>
+        </div>
+
+        <button type="button" class="sidebar-meta-btn" id="sidebar-profile-btn" title="Manage Creator Profiles">
+          <span class="sidebar-meta-key">Profile</span>
+          <span class="sidebar-meta-val" id="sidebar-profile-val">Default</span>
+        </button>
+
+        <button type="button" class="sidebar-meta-btn" id="sidebar-llm-btn" title="Configure AI Engine">
+          <span class="sidebar-meta-key">AI Engine</span>
+          <span class="sidebar-meta-val" id="sidebar-llm-val">Auto</span>
+        </button>
+
+        <div class="theme-toggle-row">
+          <span class="theme-label">Theme</span>
+          <div class="theme-switch" role="group" aria-label="Color theme">
+            <button type="button" class="theme-btn is-active" data-theme-pick="light" title="Warm Cream">
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <circle cx="8" cy="8" r="3.2" stroke="currentColor" stroke-width="1.5"/>
+                <path d="M8 1.6v1.6M8 12.8v1.6M1.6 8h1.6M12.8 8h1.6M3.5 3.5l1.1 1.1M11.4 11.4l1.1 1.1M12.5 3.5l-1.1 1.1M4.6 11.4l-1.1 1.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+              </svg>
+              <span>Cream</span>
+            </button>
+            <button type="button" class="theme-btn" data-theme-pick="dark" title="Warm Espresso">
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M13.2 10.2A5.5 5.5 0 0 1 5.8 2.8a5.6 5.6 0 1 0 7.4 7.4Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+              </svg>
+              <span>Dark</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ================================================================
+         Right Main Column: Top Utility Bar + Views + Docked Console
+         ================================================================ -->
+    <div class="main-column">
+      <!-- Top Utility Bar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 class="topbar-title" id="topbar-title">Pipeline</h1>
+          <span class="topbar-sub" id="topbar-sub">Transform 16:9 streams and VODs into 9:16 vertical clips</span>
+        </div>
+        <div class="topbar-right">
+          <div class="topbar-profile-group">
+            <span class="topbar-label">Profile</span>
+            <div class="ui-select is-compact" id="top-profile-select"></div>
+          </div>
+          <button type="button" class="btn btn-danger-soft btn-sm btn-pill" id="top-clear-cache-btn" title="Safely clear temporary workspace media while keeping accounts &amp; queues intact">
+            <span id="top-clear-cache-label">Clear Cache (0 B)</span>
+          </button>
+          <button type="button" class="btn btn-secondary btn-sm btn-pill" id="top-open-output-btn">
+            Open Output
+          </button>
+        </div>
+      </header>
+
+      <!-- Main View Stage -->
+      <main class="view-stage">
+        <!-- ==============================================================
+             VIEW 1: PIPELINE (Balanced 2-Column Studio)
+             ============================================================== -->
+        <section class="view is-active" id="view-pipeline" aria-label="Pipeline">
+          <div class="pipeline-grid">
+            <!-- Left Column (~56%) -->
+            <div class="stack-col">
+              <!-- Media Sources Card -->
+              <div class="studio-card">
+                <div class="card-head">
+                  <div class="card-actions">
+                    <h2 class="card-title">Media Sources</h2>
+                    <span class="pill-badge tone-coral mono" id="pipe-queue-pill">0 queued</span>
+                    <span class="pill-badge tone-sage" id="pipe-cached-pill" hidden>source.mp4 cached</span>
+                  </div>
+                  <div class="card-actions">
+                    <button type="button" class="btn btn-secondary btn-sm" id="pipe-add-files-btn">Add Files</button>
+                    <button type="button" class="btn btn-ghost btn-sm" id="pipe-clear-queue-btn">Clear</button>
+                  </div>
+                </div>
+
+                <textarea
+                  id="pipe-sources"
+                  class="textarea-mono"
+                  rows="3"
+                  placeholder="Paste YouTube or Twitch URLs, or local video paths (one per line, or drag files here)"
+                  spellcheck="false"
+                ></textarea>
+
+                <!-- Warm Inline Multi-File Picker (zero OS/GTK broken dialogs) -->
+                <div class="file-picker-drawer" id="pipe-file-drawer" hidden>
+                  <div class="fp-header">
+                    <button type="button" class="btn btn-secondary btn-xs" id="fp-up-btn">Up</button>
+                    <span class="fp-path mono" id="fp-current-path"></span>
+                    <button type="button" class="btn btn-primary btn-xs" id="fp-add-selected-btn" hidden>Add Selected (0)</button>
+                    <button type="button" class="btn btn-ghost btn-xs" id="fp-close-btn">Done</button>
+                  </div>
+                  <div class="fp-quick-bar" id="fp-quick-dirs"></div>
+                  <div class="fp-list" id="fp-entries"></div>
+                </div>
+              </div>
+
+              <!-- Core Settings Card -->
+              <div class="studio-card">
+                <div class="card-head">
+                  <h2 class="card-title">Core Settings</h2>
+                </div>
+
+                <div class="field" style="margin-bottom: 14px;">
+                  <span class="field-label">Reframing layout</span>
+                  <div class="pill-group" id="pipe-layout-pills" role="radiogroup" aria-label="Reframing layout">
+                    <button type="button" class="pill-opt is-active" data-layout="smart_split">smart_split</button>
+                    <button type="button" class="pill-opt" data-layout="smart_face">smart_face</button>
+                    <button type="button" class="pill-opt" data-layout="split">split</button>
+                    <button type="button" class="pill-opt" data-layout="blur_bg">blur_bg</button>
+                    <button type="button" class="pill-opt" data-layout="center">center</button>
+                  </div>
+                </div>
+
+                <div class="grid-3">
+                  <div class="field">
+                    <span class="field-label">Detection mode</span>
+                    <div class="ui-select" id="pipe-mode"></div>
+                  </div>
+                  <div class="field">
+                    <span class="field-label">Language</span>
+                    <div class="ui-select" id="pipe-lang"></div>
+                  </div>
+                  <div class="field">
+                    <span class="field-label" id="pipe-clips-count-label">Max clips</span>
+                    <div class="ui-stepper" id="pipe-max-clips" data-min="1" data-max="50" data-step="1" data-value="8"></div>
+                  </div>
+                </div>
+
+                <div class="ui-slider-wrap" id="pipe-score-wrap" style="margin-top: 14px;">
+                  <div class="field-label">
+                    <span>Minimum clip score</span>
+                    <span class="pill-badge tone-amber mono" id="pipe-min-score-badge">6.0</span>
+                  </div>
+                  <div class="ui-slider" id="pipe-min-score" data-min="1.0" data-max="9.5" data-step="0.5" data-value="6.0"></div>
+                </div>
+
+                <!-- Collapsible Advanced & Audio (CLOSED by default) -->
+                <div class="accordion-box">
+                  <button type="button" class="accordion-trigger" id="pipe-adv-toggle" aria-expanded="false">
+                    <span>Advanced &amp; Audio</span>
+                    <svg class="accordion-chevron" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M4 6.2L8 10.2L12 6.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </button>
+
+                  <div class="accordion-body" id="pipe-adv-body" hidden>
+                    <div class="grid-2">
+                      <div class="field">
+                        <span class="field-label">Whisper model</span>
+                        <div class="ui-select" id="pipe-whisper-model"></div>
+                      </div>
+                      <div class="field">
+                        <span class="field-label">Webcam preset</span>
+                        <div class="ui-select" id="pipe-split-preset"></div>
+                      </div>
+                      <div class="field">
+                        <span class="field-label">Clip count strategy</span>
+                        <div class="ui-select" id="pipe-count-mode"></div>
+                      </div>
+                      <div class="field">
+                        <span class="field-label">Clip filter (--only)</span>
+                        <input type="text" id="pipe-only" class="mono" placeholder="e.g. 1,3-4" />
+                      </div>
+                    </div>
+
+                    <div class="toggles-grid">
+                      <div class="switch-row">
+                        <button type="button" class="ui-switch" id="pipe-normalize" role="switch" aria-checked="true"></button>
+                        <span>Normalize loudness (-14 LUFS)</span>
+                      </div>
+                      <div class="switch-row">
+                        <button type="button" class="ui-switch" id="pipe-cut-silences" role="switch" aria-checked="false"></button>
+                        <span>Cut internal dead silences</span>
+                      </div>
+                      <div class="switch-row">
+                        <button type="button" class="ui-switch" id="pipe-pause-review" role="switch" aria-checked="false"></button>
+                        <span>Pause after Find for Review</span>
+                      </div>
+                      <div class="switch-row">
+                        <button type="button" class="ui-switch" id="pipe-force" role="switch" aria-checked="false"></button>
+                        <span>Force re-run cached steps</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Auto-Publish Card -->
+              <div class="studio-card">
+                <div class="card-head">
+                  <h2 class="card-title">Auto-Publish</h2>
+                  <div class="switch-row">
+                    <button type="button" class="ui-switch tone-sage" id="pipe-auto-post" role="switch" aria-checked="false"></button>
+                    <span>Auto-queue after render</span>
+                  </div>
+                </div>
+
+                <div class="platform-toggles-row">
+                  <div class="plat-switch-chip">
+                    <span class="status-dot" id="pipe-dot-tiktok"></span>
+                    <span>TikTok</span>
+                    <button type="button" class="ui-switch is-sm" id="pipe-plat-tiktok" role="switch" aria-checked="true"></button>
+                  </div>
+                  <div class="plat-switch-chip">
+                    <span class="status-dot" id="pipe-dot-youtube"></span>
+                    <span>YouTube</span>
+                    <button type="button" class="ui-switch is-sm" id="pipe-plat-youtube" role="switch" aria-checked="false"></button>
+                  </div>
+                  <div class="plat-switch-chip">
+                    <span class="status-dot" id="pipe-dot-instagram"></span>
+                    <span>Instagram</span>
+                    <button type="button" class="ui-switch is-sm" id="pipe-plat-instagram" role="switch" aria-checked="false"></button>
+                  </div>
+                </div>
+
+                <div class="auto-pub-footer">
+                  <span class="muted-text" style="font-size: 12.5px;">Schedule spacing between queued posts</span>
+                  <div style="width: 170px;">
+                    <div class="ui-select is-compact" id="pipe-publish-every"></div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Pipeline Action Bar -->
+              <div class="studio-card" style="padding: 14px 18px;">
+                <div class="pipeline-action-bar">
+                  <button type="button" class="btn btn-primary" id="pipe-run-btn">
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M4.5 3.2L12.5 8l-8 4.8V3.2Z" fill="currentColor"/>
+                    </svg>
+                    <span>Run Pipeline</span>
+                  </button>
+                  <button type="button" class="btn btn-stop" id="pipe-stop-btn" disabled>
+                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <rect x="3.5" y="3.5" width="9" height="9" rx="1.8" fill="currentColor"/>
+                    </svg>
+                    <span>Stop</span>
+                  </button>
+                  <button type="button" class="btn btn-secondary" id="pipe-preview-btn">Preview Split</button>
+                  <button type="button" class="btn btn-secondary" id="pipe-single-steps-btn">
+                    <span>Single Steps</span>
+                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M4 6.2L8 10.2L12 6.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Right Studio Stage (~44%) -->
+            <div class="stack-col">
+              <!-- Tactile 5-Step Progress Tracker -->
+              <div class="studio-card">
+                <div class="card-head" style="margin-bottom: 10px;">
+                  <h2 class="card-title">Pipeline Progress</h2>
+                  <span class="pill-badge mono" id="pipe-batch-pill" hidden>Batch 1/1</span>
+                </div>
+                <div class="step-tracker" id="pipe-step-tracker">
+                  <div class="step-item" data-step-node="download"><span class="step-circle mono">1</span><span>Download</span></div>
+                  <div class="step-item" data-step-node="transcribe"><span class="step-circle mono">2</span><span>Transcribe</span></div>
+                  <div class="step-item" data-step-node="find"><span class="step-circle mono">3</span><span>Find</span></div>
+                  <div class="step-item" data-step-node="render"><span class="step-circle mono">4</span><span>Render</span></div>
+                  <div class="step-item" data-step-node="publish"><span class="step-circle mono">5</span><span>Publish</span></div>
+                </div>
+                <div class="progress-track">
+                  <div class="progress-fill" id="pipe-progress-fill"></div>
+                </div>
+              </div>
+
+              <!-- 9:16 Preview Stage Card -->
+              <div class="studio-card">
+                <div class="card-head">
+                  <div class="pill-group" id="pipe-stage-tabs">
+                    <button type="button" class="pill-opt is-active" data-stage-tab="split">Split Preview</button>
+                    <button type="button" class="pill-opt" data-stage-tab="safezone">Safe Zones</button>
+                    <button type="button" class="pill-opt" data-stage-tab="recent">Recent Clips</button>
+                  </div>
+                  <div class="card-actions">
+                    <button type="button" class="btn btn-ghost btn-xs" id="pipe-source-grid-btn" hidden>Source Grid</button>
+                    <button type="button" class="btn btn-secondary btn-xs" id="pipe-stage-regen-btn">Refresh</button>
+                  </div>
+                </div>
+
+                <div class="stage-viewport-mat" id="pipe-stage-mat">
+                  <!-- Empty 9:16 Composition Placeholder -->
+                  <div class="aspect-9-16-frame" id="pipe-stage-empty">
+                    <svg width="34" height="34" viewBox="0 0 24 24" fill="none" style="color: var(--text-muted);" aria-hidden="true">
+                      <rect x="6" y="2.5" width="12" height="19" rx="2.5" stroke="currentColor" stroke-width="1.5"/>
+                      <line x1="6" y1="10.2" x2="18" y2="10.2" stroke="currentColor" stroke-width="1.3" stroke-dasharray="2 2"/>
+                    </svg>
+                    <strong style="font-size: 13px;">9:16 Studio Frame</strong>
+                    <span class="muted-text" style="font-size: 12px;">Inspect webcam/content split geometry and social safe zones before rendering.</span>
+                    <button type="button" class="btn btn-secondary btn-sm" id="pipe-empty-preview-btn">Generate Split Preview</button>
+                  </div>
+
+                  <img id="pipe-stage-img" class="preview-stage-img" alt="9:16 layout preview" hidden />
+                  <div id="pipe-recent-grid" class="recent-mini-grid" hidden></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==============================================================
+             VIEW 2: REVIEW (Full Clip Review & Transcript Correction Studio)
+             ============================================================== -->
+        <section class="view view-locked" id="view-review" aria-label="Clip Review Studio">
+          <div class="review-bar">
+            <div class="card-actions">
+              <div style="min-width: 240px;" id="rev-ws-wrap" hidden>
+                <div class="ui-select is-compact" id="rev-workspace-select"></div>
+              </div>
+              <span class="pill-badge tone-sky" id="rev-summary-pill">0 clips loaded</span>
+            </div>
+
+            <div class="card-actions">
+              <button type="button" class="btn btn-secondary btn-sm" id="rev-find-toggle-btn">Global Find &amp; Replace</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="rev-revert-words-btn" hidden>Revert Words</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="rev-save-btn">Save Changes</button>
+              <button type="button" class="btn btn-primary btn-sm" id="rev-save-render-btn">Save &amp; Render Approved</button>
+            </div>
+          </div>
+
+          <!-- Inline Global Find & Replace Bar (zero popup dialogs) -->
+          <div class="find-replace-inline" id="rev-find-bar" style="margin-bottom: 12px;" hidden>
+            <input type="text" id="rev-find-input" placeholder="Find word or phrase" />
+            <input type="text" id="rev-replace-input" placeholder="Replace with" />
+            <div class="switch-row">
+              <button type="button" class="ui-switch is-sm" id="rev-find-case" role="switch" aria-checked="false"></button>
+              <span>Match case</span>
+            </div>
+            <div class="switch-row">
+              <button type="button" class="ui-switch is-sm" id="rev-find-whole" role="switch" aria-checked="true"></button>
+              <span>Whole word</span>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="rev-find-apply-btn">Replace All</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="rev-find-close-btn">Close</button>
+          </div>
+
+          <div class="review-layout">
+            <!-- Left List of Detected Clips -->
+            <div class="studio-card review-list-card">
+              <div class="review-bulk-head">
+                <div class="card-actions">
+                  <button type="button" class="btn btn-secondary btn-xs" id="rev-approve-all-btn">Approve All</button>
+                  <button type="button" class="btn btn-secondary btn-xs" id="rev-reject-below-btn">Reject &lt; Score</button>
+                </div>
+                <div style="width: 88px;" title="Score threshold for Reject < Score">
+                  <div class="ui-stepper" id="rev-reject-score" data-min="1.0" data-max="9.5" data-step="0.5" data-value="6.0"></div>
+                </div>
+                <button type="button" class="btn btn-danger-soft btn-xs" id="rev-delete-rejected-btn">Delete Rejected</button>
+              </div>
+              <div class="review-clip-scroll" id="rev-clip-list"></div>
+            </div>
+
+            <!-- Right Clip Inspector -->
+            <div class="studio-card review-inspector-card" id="rev-inspector">
+              <div class="empty-box" id="rev-empty-state">
+                <p style="font-weight: 600; margin-bottom: 6px;">No detected clips loaded yet</p>
+                <p class="muted-text" style="font-size: 12.5px; margin-bottom: 14px;">
+                  Run Find Clips (or Run Pipeline with Pause after Find for Review) to inspect timestamps, thumbnails, and word-level transcripts.
+                </p>
+                <button type="button" class="btn btn-secondary btn-sm" id="rev-goto-pipeline-btn">Go to Pipeline</button>
+              </div>
+
+              <div id="rev-inspector-content" style="display: flex; flex-direction: column; gap: 15px;" hidden>
+                <!-- Start / Mid / End Thumbnail Strip + Play Segment -->
+                <div class="filmstrip-stage">
+                  <div class="card-head" style="margin-bottom: 10px;">
+                    <span style="font-weight: 600; font-size: 13.5px;" id="rev-active-heading">Clip #01</span>
+                    <div class="card-actions">
+                      <span class="pill-badge tone-amber mono" id="rev-duration-badge">0.0s</span>
+                      <button type="button" class="btn btn-primary btn-xs" id="rev-play-segment-btn">Play Segment</button>
+                      <button type="button" class="btn btn-secondary btn-xs" id="rev-ext-segment-btn" title="Open segment in ffplay">External Player</button>
+                    </div>
+                  </div>
+
+                  <div class="filmstrip-grid">
+                    <div class="film-frame">
+                      <img id="rev-thumb-start" alt="Start frame" />
+                      <span class="film-tag mono" id="rev-tag-start">Start</span>
+                    </div>
+                    <div class="film-frame">
+                      <img id="rev-thumb-mid" alt="Midpoint frame" />
+                      <span class="film-tag mono" id="rev-tag-mid">Mid</span>
+                    </div>
+                    <div class="film-frame">
+                      <img id="rev-thumb-end" alt="End frame" />
+                      <span class="film-tag mono" id="rev-tag-end">End</span>
+                    </div>
+                  </div>
+
+                  <!-- Collapsible Inline Segment Video Player -->
+                  <div class="segment-video-box" id="rev-video-wrap" hidden>
+                    <video id="rev-video" controls playsinline preload="metadata"></video>
+                  </div>
+                </div>
+
+                <!-- Timestamp Trim & Nudge Pills (-2s, -0.5s, +0.5s, +2s) -->
+                <div class="trim-nudge-bar">
+                  <div class="nudge-cluster">
+                    <span class="field-label" style="margin-right: 4px;">Start</span>
+                    <button type="button" class="btn btn-secondary btn-xs mono" data-rev-nudge="start:-2.0">-2s</button>
+                    <button type="button" class="btn btn-secondary btn-xs mono" data-rev-nudge="start:-0.5">-0.5s</button>
+                    <input type="text" id="rev-start-ts" class="mono ts-box" />
+                    <button type="button" class="btn btn-secondary btn-xs mono" data-rev-nudge="start:0.5">+0.5s</button>
+                    <button type="button" class="btn btn-secondary btn-xs mono" data-rev-nudge="start:2.0">+2s</button>
+                  </div>
+
+                  <div class="nudge-cluster">
+                    <span class="field-label" style="margin-right: 4px;">End</span>
+                    <button type="button" class="btn btn-secondary btn-xs mono" data-rev-nudge="end:-2.0">-2s</button>
+                    <button type="button" class="btn btn-secondary btn-xs mono" data-rev-nudge="end:-0.5">-0.5s</button>
+                    <input type="text" id="rev-end-ts" class="mono ts-box" />
+                    <button type="button" class="btn btn-secondary btn-xs mono" data-rev-nudge="end:0.5">+0.5s</button>
+                    <button type="button" class="btn btn-secondary btn-xs mono" data-rev-nudge="end:2.0">+2s</button>
+                  </div>
+                </div>
+
+                <!-- Word-Level Subtitle Transcript Editor -->
+                <div class="field">
+                  <div class="field-label">
+                    <span>Word-level subtitle transcript (synced to words.json)</span>
+                    <div class="card-actions">
+                      <span class="mono muted-text" id="rev-word-count">0 words</span>
+                      <button type="button" class="btn btn-secondary btn-xs" id="rev-regen-copy-btn">Regenerate Social Copy</button>
+                    </div>
+                  </div>
+                  <textarea id="rev-transcript" rows="4" spellcheck="true"></textarea>
+                </div>
+
+                <!-- Clip Metadata & Social Copy Fields -->
+                <div class="grid-3">
+                  <label class="field">
+                    <span class="field-label">Title slug</span>
+                    <input type="text" id="rev-slug" class="mono" />
+                  </label>
+                  <label class="field">
+                    <span class="field-label">Cover headline</span>
+                    <input type="text" id="rev-cover" />
+                  </label>
+                  <label class="field">
+                    <span class="field-label">Opening hook</span>
+                    <input type="text" id="rev-hook" />
+                  </label>
+                </div>
+
+                <div class="grid-2">
+                  <label class="field">
+                    <span class="field-label">Post title</span>
+                    <input type="text" id="rev-post-title" />
+                  </label>
+                  <label class="field">
+                    <span class="field-label">Hashtags</span>
+                    <input type="text" id="rev-hashtags" placeholder="#fyp #viral #clips" />
+                  </label>
+                </div>
+
+                <label class="field">
+                  <div class="field-label">
+                    <span>Description</span>
+                    <span class="mono muted-text" id="rev-caption-len">0 / 2200</span>
+                  </div>
+                  <textarea id="rev-description" rows="2"></textarea>
+                </label>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==============================================================
+             VIEW 3: CLIPS (Output Gallery, 9:16 Player & Live Copy Editor)
+             ============================================================== -->
+        <section class="view view-locked" id="view-clips" aria-label="Rendered Clips Gallery">
+          <div class="review-bar">
+            <div class="card-actions">
+              <span class="pill-badge tone-sage" id="clips-count-pill">0 rendered clips</span>
+            </div>
+            <div class="card-actions">
+              <button type="button" class="btn btn-secondary btn-sm" id="clips-regen-covers-btn">Regenerate Covers</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="clips-regen-all-copy-btn">Regenerate All Copy</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="clips-refresh-btn">Refresh</button>
+            </div>
+          </div>
+
+          <div class="clips-studio-grid">
+            <!-- Gallery Column -->
+            <div class="gallery-scroll" id="clips-gallery"></div>
+
+            <!-- 9:16 Embedded Video Player Stage -->
+            <div class="studio-card player-stage-card">
+              <div class="card-head">
+                <span class="card-title mono" id="clips-player-title" style="font-size: 13px;">No clip selected</span>
+                <div class="card-actions">
+                  <div class="pill-group" id="clips-media-toggle" hidden>
+                    <button type="button" class="pill-opt is-active" data-media-kind="video">Video</button>
+                    <button type="button" class="pill-opt" data-media-kind="cover">Cover</button>
+                  </div>
+                  <button type="button" class="btn btn-secondary btn-xs" id="clips-ext-player-btn" disabled title="Open MP4 in system media player">
+                    Open External Player
+                  </button>
+                </div>
+              </div>
+
+              <div class="cinema-9-16-box">
+                <div class="empty-box" id="clips-empty-box">
+                  <p style="font-weight: 600; margin-bottom: 6px;">Output folder is empty</p>
+                  <p class="muted-text" style="font-size: 12.5px;">Rendered 1080x1920 MP4 clips and covers appear here automatically.</p>
+                </div>
+                <video id="clips-video" controls playsinline preload="metadata" hidden></video>
+                <img id="clips-cover-img" alt="Rendered cover" hidden />
+              </div>
+            </div>
+
+            <!-- Live Copy Editor & Formatted Platform Preview -->
+            <div class="studio-card copy-editor-card">
+              <div class="card-head" style="margin-bottom: 2px;">
+                <h2 class="card-title">Social Copy &amp; Publish</h2>
+                <button type="button" class="btn btn-primary btn-xs" id="clips-quick-publish-btn" disabled>Enqueue / Publish</button>
+              </div>
+
+              <label class="field">
+                <span class="field-label">Opening hook</span>
+                <input type="text" id="clips-hook" />
+              </label>
+
+              <label class="field">
+                <span class="field-label">Post title</span>
+                <input type="text" id="clips-post-title" />
+              </label>
+
+              <label class="field">
+                <span class="field-label">Description</span>
+                <textarea id="clips-description" rows="3"></textarea>
+              </label>
+
+              <label class="field">
+                <div class="field-label">
+                  <span>Hashtags</span>
+                  <span class="mono muted-text" id="clips-char-counter">0 / 2200</span>
+                </div>
+                <input type="text" id="clips-hashtags" placeholder="#fyp #viral #clips" />
+              </label>
+
+              <div class="card-actions">
+                <button type="button" class="btn btn-primary btn-sm" id="clips-save-copy-btn" disabled>Save Copy</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="clips-regen-one-btn" disabled>Regenerate Copy</button>
+              </div>
+
+              <div style="border-top: 1px solid var(--border-card); padding-top: 10px;">
+                <div class="card-head" style="margin-bottom: 8px;">
+                  <span class="field-label">Formatted preview</span>
+                  <div class="pill-group" id="clips-plat-tabs">
+                    <button type="button" class="pill-opt is-active" data-plat-preview="tiktok">TikTok</button>
+                    <button type="button" class="pill-opt" data-plat-preview="youtube">YouTube</button>
+                    <button type="button" class="pill-opt" data-plat-preview="instagram">Instagram</button>
+                  </div>
+                </div>
+                <div class="formatted-preview-well" id="clips-formatted-preview">Select a rendered clip to preview platform formatting.</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==============================================================
+             VIEW 4: PUBLISH (Accounts + Background systemd Queue & Scheduler)
+             ============================================================== -->
+        <section class="view" id="view-publish" aria-label="Multi-Platform Publishing">
+          <div class="subtab-bar">
+            <div class="pill-group" id="pub-subtabs">
+              <button type="button" class="pill-opt is-active" data-pub-tab="queue">Queue &amp; Scheduler</button>
+              <button type="button" class="pill-opt" data-pub-tab="tiktok">TikTok</button>
+              <button type="button" class="pill-opt" data-pub-tab="youtube">YouTube Shorts</button>
+              <button type="button" class="pill-opt" data-pub-tab="instagram">Instagram Reels</button>
+            </div>
+            <div class="card-actions">
+              <div class="card-actions" id="pub-conn-badges"></div>
+              <button type="button" class="btn btn-secondary btn-sm" id="pub-refresh-btn">Refresh</button>
+            </div>
+          </div>
+
+          <!-- Sub-tab: Queue & Scheduler -->
+          <div id="pub-pane-queue" class="stack-col">
+            <div class="studio-card">
+              <div class="card-head">
+                <h2 class="card-title">Schedule &amp; Publish Rendered Clips</h2>
+                <div class="card-actions">
+                  <button type="button" class="btn btn-secondary btn-sm" id="pub-dryrun-btn">Dry-Run Preview</button>
+                  <button type="button" class="btn btn-primary btn-sm" id="pub-launch-btn">Publish / Enqueue</button>
+                </div>
+              </div>
+
+              <div class="auto-pub-footer" style="border-top: 0; padding-top: 0;">
+                <div class="platform-toggles-row" style="margin-bottom: 0;">
+                  <div class="plat-switch-chip">
+                    <span>TikTok</span>
+                    <button type="button" class="ui-switch is-sm" id="pub-use-tiktok" role="switch" aria-checked="true"></button>
+                  </div>
+                  <div class="plat-switch-chip">
+                    <span>YouTube Shorts</span>
+                    <button type="button" class="ui-switch is-sm" id="pub-use-youtube" role="switch" aria-checked="false"></button>
+                  </div>
+                  <div class="plat-switch-chip">
+                    <span>Instagram Reels</span>
+                    <button type="button" class="ui-switch is-sm" id="pub-use-instagram" role="switch" aria-checked="false"></button>
+                  </div>
+                </div>
+
+                <div class="card-actions">
+                  <div style="width: 165px;">
+                    <div class="ui-select is-compact" id="pub-interval"></div>
+                  </div>
+                  <div style="width: 130px;">
+                    <input type="text" id="pub-only" class="mono" placeholder="Only (e.g. 1,3)" style="height: 32px;" />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Background systemd Timer & Batch Cache Controls -->
+            <div class="grid-2">
+              <div class="studio-card">
+                <div class="card-head" style="margin-bottom: 6px;">
+                  <h2 class="card-title">Background Scheduler (systemd --user)</h2>
+                  <span class="pill-badge" id="pub-systemd-badge">Checking...</span>
+                </div>
+                <p class="helper-text" style="margin-bottom: 12px;">Runs queue ticks automatically in the background even when Auto-Clipper is closed.</p>
+                <div class="card-actions">
+                  <button type="button" class="btn btn-secondary btn-sm" id="pub-systemd-btn">Install Timer</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="pub-tick-now-btn">Run Due Tick Now</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="pub-clear-failed-btn">Clear Failed</button>
+                </div>
+              </div>
+
+              <div class="studio-card">
+                <div class="card-head" style="margin-bottom: 6px;">
+                  <h2 class="card-title">Batch Media Cache</h2>
+                  <span class="pill-badge mono" id="pub-batch-size-badge">0 slots (0 B)</span>
+                </div>
+                <p class="helper-text" style="margin-bottom: 12px;">Clean heavy source media from finished multi-video batch slots without touching output/ or auth tokens.</p>
+                <div class="card-actions" style="justify-content: space-between;">
+                  <div class="switch-row">
+                    <button type="button" class="ui-switch is-sm" id="pub-auto-clean-switch" role="switch" aria-checked="false"></button>
+                    <span>Auto-clean after publish</span>
+                  </div>
+                  <button type="button" class="btn btn-danger-soft btn-sm" id="pub-clean-batch-btn">Clean Batch Media Cache</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Active & Scheduled Queue Table -->
+            <div class="studio-card">
+              <div class="card-head">
+                <h2 class="card-title">Scheduled Queue</h2>
+              </div>
+              <div class="data-table-wrap">
+                <table class="studio-table">
+                  <thead>
+                    <tr>
+                      <th>Platform</th>
+                      <th>Clip</th>
+                      <th>Scheduled</th>
+                      <th>Status</th>
+                      <th style="text-align: right;">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="pub-queue-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- Publish History & Scheduler Log -->
+            <div class="grid-2">
+              <div class="studio-card">
+                <div class="card-head"><h2 class="card-title">Recent History</h2></div>
+                <div class="data-table-wrap">
+                  <table class="studio-table">
+                    <thead>
+                      <tr><th>Platform</th><th>Clip</th><th>Published</th></tr>
+                    </thead>
+                    <tbody id="pub-history-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div class="studio-card">
+                <div class="card-head"><h2 class="card-title">Scheduler Log</h2></div>
+                <pre class="formatted-preview-well mono" id="pub-scheduler-log" style="margin: 0; max-height: 220px;">No scheduler activity yet.</pre>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-tab: TikTok -->
+          <div id="pub-pane-tiktok" class="narrow-container" hidden>
+            <div class="studio-card">
+              <div class="card-head">
+                <div>
+                  <h2 class="card-title">TikTok Content Posting API v2</h2>
+                  <p class="helper-text" id="acc-tt-status">Checking connection...</p>
+                </div>
+                <div class="card-actions">
+                  <button type="button" class="btn btn-secondary btn-sm" id="acc-tt-connect-btn">Connect via Browser</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="acc-tt-verify-btn">Test Connection</button>
+                  <button type="button" class="btn btn-danger-soft btn-sm" id="acc-tt-disconnect-btn">Disconnect</button>
+                </div>
+              </div>
+
+              <div class="grid-3">
+                <label class="field">
+                  <span class="field-label">Client key <span class="mono dim-text" id="acc-tt-key-hint"></span></span>
+                  <input type="password" id="acc-tt-client-key" placeholder="Leave blank to keep stored" autocomplete="off" />
+                </label>
+                <label class="field">
+                  <span class="field-label">Client secret <span class="mono dim-text" id="acc-tt-secret-hint"></span></span>
+                  <input type="password" id="acc-tt-client-secret" placeholder="Leave blank to keep stored" autocomplete="off" />
+                </label>
+                <label class="field">
+                  <span class="field-label">Redirect URI</span>
+                  <input type="text" id="acc-tt-redirect" class="mono" />
+                </label>
+                <div class="field">
+                  <span class="field-label">Post mode</span>
+                  <div class="ui-select" id="acc-tt-mode"></div>
+                </div>
+                <div class="field">
+                  <span class="field-label">Privacy level</span>
+                  <div class="ui-select" id="acc-tt-privacy"></div>
+                </div>
+                <label class="field">
+                  <span class="field-label">Default hashtags</span>
+                  <input type="text" id="acc-tt-tags" placeholder="fyp viral foryou clips" />
+                </label>
+              </div>
+
+              <div class="toggles-grid" style="margin-top: 14px;">
+                <div class="switch-row">
+                  <button type="button" class="ui-switch" id="acc-tt-fallback" role="switch" aria-checked="true"></button>
+                  <span>Auto-fallback to SELF_ONLY for unaudited apps</span>
+                </div>
+                <div class="switch-row">
+                  <button type="button" class="ui-switch" id="acc-tt-censor" role="switch" aria-checked="true"></button>
+                  <span>Censor profanity in captions</span>
+                </div>
+                <div class="switch-row">
+                  <button type="button" class="ui-switch" id="acc-tt-autopost" role="switch" aria-checked="false"></button>
+                  <span>Auto-post after render</span>
+                </div>
+              </div>
+
+              <div style="margin-top: 16px;">
+                <button type="button" class="btn btn-primary" id="acc-tt-save-btn">Save TikTok Settings</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-tab: YouTube Shorts -->
+          <div id="pub-pane-youtube" class="narrow-container" hidden>
+            <div class="studio-card">
+              <div class="card-head">
+                <div>
+                  <h2 class="card-title">YouTube Shorts (Data API v3 OAuth + PKCE)</h2>
+                  <p class="helper-text" id="acc-yt-status">Checking connection...</p>
+                </div>
+                <div class="card-actions">
+                  <button type="button" class="btn btn-secondary btn-sm" id="acc-yt-connect-btn">Connect via Browser</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="acc-yt-verify-btn">Test Connection</button>
+                  <button type="button" class="btn btn-danger-soft btn-sm" id="acc-yt-disconnect-btn">Disconnect</button>
+                </div>
+              </div>
+
+              <div class="grid-3">
+                <label class="field">
+                  <span class="field-label">OAuth Client ID</span>
+                  <input type="text" id="acc-yt-client-id" class="mono" />
+                </label>
+                <label class="field">
+                  <span class="field-label">Client secret <span class="mono dim-text" id="acc-yt-secret-hint"></span></span>
+                  <input type="password" id="acc-yt-client-secret" placeholder="Leave blank to keep stored" autocomplete="off" />
+                </label>
+                <label class="field">
+                  <span class="field-label">
+                    <span>Redirect URI</span>
+                    <button type="button" class="btn btn-ghost btn-xs" id="acc-yt-copy-uri">Copy</button>
+                  </span>
+                  <input type="text" id="acc-yt-redirect" class="mono" />
+                </label>
+                <div class="field">
+                  <span class="field-label">Privacy status</span>
+                  <div class="ui-select" id="acc-yt-privacy"></div>
+                </div>
+                <div class="field">
+                  <span class="field-label">Category</span>
+                  <div class="ui-select" id="acc-yt-category"></div>
+                </div>
+                <div class="field">
+                  <span class="field-label">Publish interval (minutes)</span>
+                  <div class="ui-stepper" id="acc-yt-interval" data-min="0" data-max="1440" data-step="15" data-value="180"></div>
+                </div>
+              </div>
+
+              <div class="toggles-grid" style="margin-top: 14px;">
+                <div class="switch-row">
+                  <button type="button" class="ui-switch" id="acc-yt-kids" role="switch" aria-checked="false"></button>
+                  <span>Made for kids</span>
+                </div>
+                <div class="switch-row">
+                  <button type="button" class="ui-switch" id="acc-yt-shorts-tag" role="switch" aria-checked="true"></button>
+                  <span>Append #Shorts tag</span>
+                </div>
+                <div class="switch-row">
+                  <button type="button" class="ui-switch" id="acc-yt-native-sched" role="switch" aria-checked="true"></button>
+                  <span>Use YouTube native publishAt scheduling</span>
+                </div>
+              </div>
+
+              <div style="margin-top: 16px;">
+                <button type="button" class="btn btn-primary" id="acc-yt-save-btn">Save YouTube Settings</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-tab: Instagram Reels -->
+          <div id="pub-pane-instagram" class="narrow-container" hidden>
+            <div class="studio-card">
+              <div class="card-head">
+                <div>
+                  <h2 class="card-title">Instagram Reels (Meta Graph API)</h2>
+                  <p class="helper-text" id="acc-ig-status">Checking connection...</p>
+                </div>
+                <div class="card-actions">
+                  <button type="button" class="btn btn-secondary btn-sm" id="acc-ig-verify-btn">Test Connection</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="acc-ig-exchange-btn">Exchange 60d Token</button>
+                  <button type="button" class="btn btn-danger-soft btn-sm" id="acc-ig-disconnect-btn">Disconnect</button>
+                </div>
+              </div>
+
+              <div class="grid-3">
+                <label class="field">
+                  <span class="field-label">Instagram User ID</span>
+                  <input type="text" id="acc-ig-user-id" class="mono" />
+                </label>
+                <label class="field">
+                  <span class="field-label">Access token <span class="mono dim-text" id="acc-ig-token-hint"></span></span>
+                  <input type="password" id="acc-ig-token" placeholder="Leave blank to keep stored" autocomplete="off" />
+                </label>
+                <label class="field">
+                  <span class="field-label">Graph API version</span>
+                  <input type="text" id="acc-ig-api-ver" class="mono" />
+                </label>
+                <label class="field">
+                  <span class="field-label">Meta App ID</span>
+                  <input type="text" id="acc-ig-app-id" class="mono" />
+                </label>
+                <label class="field">
+                  <span class="field-label">Meta App Secret <span class="mono dim-text" id="acc-ig-app-secret-hint"></span></span>
+                  <input type="password" id="acc-ig-app-secret" placeholder="Leave blank to keep stored" autocomplete="off" />
+                </label>
+                <div class="field">
+                  <span class="field-label">Hosting bridge</span>
+                  <div class="ui-select" id="acc-ig-hosting"></div>
+                </div>
+              </div>
+
+              <!-- Dynamic Hosting Bridge Fields -->
+              <div class="grid-3" id="acc-ig-s3-box" style="margin-top: 12px;" hidden>
+                <label class="field" id="acc-ig-s3-ep-wrap">
+                  <span class="field-label">S3 / R2 endpoint</span>
+                  <input type="text" id="acc-ig-s3-endpoint" class="mono" placeholder="https://<acct>.r2.cloudflarestorage.com" />
+                </label>
+                <label class="field" id="acc-ig-s3-reg-wrap">
+                  <span class="field-label">Region</span>
+                  <input type="text" id="acc-ig-s3-region" class="mono" />
+                </label>
+                <label class="field" id="acc-ig-s3-bkt-wrap">
+                  <span class="field-label">Bucket</span>
+                  <input type="text" id="acc-ig-s3-bucket" class="mono" />
+                </label>
+                <label class="field" id="acc-ig-s3-key-wrap">
+                  <span class="field-label">S3 Access Key ID <span class="mono dim-text" id="acc-ig-s3-key-hint"></span></span>
+                  <input type="password" id="acc-ig-s3-key" placeholder="Leave blank to keep stored" autocomplete="off" />
+                </label>
+                <label class="field" id="acc-ig-s3-sec-wrap">
+                  <span class="field-label">S3 Secret Access Key <span class="mono dim-text" id="acc-ig-s3-secret-hint"></span></span>
+                  <input type="password" id="acc-ig-s3-secret" placeholder="Leave blank to keep stored" autocomplete="off" />
+                </label>
+                <label class="field">
+                  <span class="field-label">Public HTTPS base URL</span>
+                  <input type="text" id="acc-ig-public-url" class="mono" placeholder="https://cdn.example.com" />
+                </label>
+              </div>
+
+              <div class="grid-3" style="margin-top: 14px; align-items: end;">
+                <div class="field">
+                  <span class="field-label">Publish interval (minutes)</span>
+                  <div class="ui-stepper" id="acc-ig-interval" data-min="0" data-max="1440" data-step="15" data-value="180"></div>
+                </div>
+                <div class="switch-row" style="padding-bottom: 8px;">
+                  <button type="button" class="ui-switch" id="acc-ig-share-feed" role="switch" aria-checked="true"></button>
+                  <span>Share to main profile feed</span>
+                </div>
+                <div class="switch-row" style="padding-bottom: 8px;">
+                  <button type="button" class="ui-switch" id="acc-ig-cleanup" role="switch" aria-checked="true"></button>
+                  <span>Cleanup hosted object after publish</span>
+                </div>
+              </div>
+
+              <div style="margin-top: 16px;">
+                <button type="button" class="btn btn-primary" id="acc-ig-save-btn">Save Instagram Settings</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==============================================================
+             VIEW 5: SETTINGS (Creator Profiles, AI/LLM, Pipeline, Storage)
+             ============================================================== -->
+        <section class="view" id="view-settings" aria-label="Settings">
+          <div class="subtab-bar">
+            <div class="pill-group" id="set-subtabs">
+              <button type="button" class="pill-opt is-active" data-set-tab="profiles">Creator Profiles</button>
+              <button type="button" class="pill-opt" data-set-tab="llm">AI &amp; LLM</button>
+              <button type="button" class="pill-opt" data-set-tab="defaults">Pipeline &amp; Audio</button>
+              <button type="button" class="pill-opt" data-set-tab="storage">Workspace &amp; Maintenance</button>
+            </div>
+          </div>
+
+          <!-- Sub-tab: Creator Profiles -->
+          <div id="set-pane-profiles" class="profiles-studio-grid">
+            <div class="studio-card">
+              <div class="card-head">
+                <h2 class="card-title">Profiles</h2>
+                <button type="button" class="btn btn-secondary btn-xs" id="prof-new-btn">New</button>
+              </div>
+              <div class="profile-pill-list" id="prof-list"></div>
+            </div>
+
+            <div class="studio-card stack-col">
+              <div class="card-head" style="margin-bottom: 0;">
+                <h2 class="card-title" id="prof-heading">Profile Editor</h2>
+                <div class="card-actions">
+                  <button type="button" class="btn btn-secondary btn-xs" id="prof-dup-btn">Duplicate</button>
+                  <button type="button" class="btn btn-danger-soft btn-xs" id="prof-del-btn">Delete</button>
+                  <button type="button" class="btn btn-secondary btn-xs" id="prof-activate-btn">Set Active</button>
+                  <button type="button" class="btn btn-primary btn-xs" id="prof-save-btn">Save Profile</button>
+                </div>
+              </div>
+
+              <div class="grid-3">
+                <label class="field"><span class="field-label">Profile name</span><input type="text" id="pf-name" /></label>
+                <div class="field"><span class="field-label">Layout</span><div class="ui-select" id="pf-layout"></div></div>
+                <div class="field"><span class="field-label">Webcam preset</span><div class="ui-select" id="pf-preset"></div></div>
+                <div class="field"><span class="field-label">Language</span><div class="ui-select" id="pf-lang"></div></div>
+                <div class="field"><span class="field-label">Detection mode</span><div class="ui-select" id="pf-mode"></div></div>
+                <div class="field"><span class="field-label">Target LUFS</span><div class="ui-stepper" id="pf-lufs" data-min="-24" data-max="-8" data-step="0.5" data-value="-14"></div></div>
+              </div>
+
+              <div class="toggles-grid">
+                <div class="switch-row"><button type="button" class="ui-switch" id="pf-audio-norm" role="switch" aria-checked="true"></button><span>Normalize loudness</span></div>
+                <div class="switch-row"><button type="button" class="ui-switch" id="pf-audio-cut" role="switch" aria-checked="false"></button><span>Cut dead silences</span></div>
+              </div>
+
+              <div style="border-top: 1px solid var(--border-card); padding-top: 12px;">
+                <h3 class="card-title" style="margin-bottom: 10px; font-size: 13.5px;">Subtitles</h3>
+                <div class="grid-3">
+                  <label class="field"><span class="field-label">Font family</span><input type="text" id="pf-sub-font" /></label>
+                  <div class="field"><span class="field-label">Font size</span><div class="ui-stepper" id="pf-sub-size" data-min="32" data-max="140" data-step="2" data-value="84"></div></div>
+                  <div class="field"><span class="field-label">Bottom margin</span><div class="ui-stepper" id="pf-sub-margin" data-min="120" data-max="1200" data-step="20" data-value="560"></div></div>
+                  <div class="field"><span class="field-label">Text color</span><div class="ui-color" id="pf-sub-text" data-value="#FFFFFF"></div></div>
+                  <div class="field"><span class="field-label">Highlight color</span><div class="ui-color" id="pf-sub-hi" data-value="#FFFF00"></div></div>
+                  <div class="field"><span class="field-label">Outline color</span><div class="ui-color" id="pf-sub-out" data-value="#000000"></div></div>
+                </div>
+                <div class="switch-row" style="margin-top: 10px;">
+                  <button type="button" class="ui-switch" id="pf-sub-upper" role="switch" aria-checked="true"></button>
+                  <span>Uppercase word-by-word subtitles</span>
+                </div>
+              </div>
+
+              <div style="border-top: 1px solid var(--border-card); padding-top: 12px;">
+                <div class="card-head" style="margin-bottom: 10px;">
+                  <h3 class="card-title" style="font-size: 13.5px;">Opening Hook Banner</h3>
+                  <div class="card-actions">
+                    <div class="switch-row"><button type="button" class="ui-switch is-sm" id="pf-hook-enabled" role="switch" aria-checked="true"></button><span>Enabled</span></div>
+                    <div class="switch-row"><button type="button" class="ui-switch is-sm" id="pf-hook-upper" role="switch" aria-checked="true"></button><span>Uppercase</span></div>
+                  </div>
+                </div>
+                <div class="grid-3">
+                  <div class="field"><span class="field-label">Duration (s)</span><div class="ui-stepper" id="pf-hook-dur" data-min="1" data-max="10" data-step="0.5" data-value="3.0"></div></div>
+                  <div class="field"><span class="field-label">Text source</span><div class="ui-select" id="pf-hook-source"></div></div>
+                  <div class="field"><span class="field-label">Position</span><div class="ui-select" id="pf-hook-pos"></div></div>
+                  <div class="field"><span class="field-label">Font size</span><div class="ui-stepper" id="pf-hook-size" data-min="28" data-max="100" data-step="2" data-value="58"></div></div>
+                  <div class="field"><span class="field-label">Text color</span><div class="ui-color" id="pf-hook-text" data-value="#FFFFFF"></div></div>
+                  <div class="field"><span class="field-label">Accent color</span><div class="ui-color" id="pf-hook-accent" data-value="#FFFF00"></div></div>
+                </div>
+              </div>
+
+              <div style="border-top: 1px solid var(--border-card); padding-top: 12px;">
+                <h3 class="card-title" style="margin-bottom: 10px; font-size: 13.5px;">Watermark &amp; Channel Branding</h3>
+                <div class="grid-3">
+                  <label class="field"><span class="field-label">Watermark text</span><input type="text" id="pf-wm-text" placeholder="@handle" /></label>
+                  <div class="field"><span class="field-label">Position</span><div class="ui-select" id="pf-wm-pos"></div></div>
+                  <div class="field"><span class="field-label">Font size</span><div class="ui-stepper" id="pf-wm-size" data-min="18" data-max="72" data-step="2" data-value="34"></div></div>
+                  <label class="field"><span class="field-label">Extra hashtags</span><input type="text" id="pf-extra-tags" placeholder="#gaming #clips" /></label>
+                  <label class="field span-2"><span class="field-label">Caption footer</span><input type="text" id="pf-footer" placeholder="Follow for daily highlights" /></label>
+                </div>
+              </div>
+            </div>
+
+            <div class="studio-card">
+              <div class="card-head">
+                <h2 class="card-title">Live Safe-Zone Preview</h2>
+                <button type="button" class="btn btn-ghost btn-xs" id="prof-preview-refresh">Refresh</button>
+              </div>
+              <div class="stage-viewport-mat" style="min-height: 360px; margin-top: 0;">
+                <img id="prof-preview-img" class="preview-stage-img" alt="9:16 profile preview" />
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-tab: AI & LLM -->
+          <div id="set-pane-llm" class="narrow-container" hidden>
+            <div class="studio-card stack-col">
+              <div class="card-head" style="margin-bottom: 0;">
+                <div>
+                  <h2 class="card-title">AI / Cloud &amp; Local LLM Setup</h2>
+                  <p class="helper-text" id="llm-active-summary">Resolving provider...</p>
+                </div>
+                <div class="card-actions">
+                  <button type="button" class="btn btn-secondary btn-sm" id="llm-test-btn">Test Connection</button>
+                  <button type="button" class="btn btn-primary btn-sm" id="llm-save-btn">Save LLM Settings</button>
+                </div>
+              </div>
+
+              <div class="grid-3">
+                <div class="field"><span class="field-label">Active provider</span><div class="ui-select" id="llm-provider"></div></div>
+                <div class="field"><span class="field-label">Chunk minutes</span><div class="ui-stepper" id="llm-chunk-mins" data-min="3" data-max="60" data-step="1" data-value="20"></div></div>
+                <div class="field"><span class="field-label">Timeout (s)</span><div class="ui-stepper" id="llm-timeout" data-min="10" data-max="600" data-step="10" data-value="60"></div></div>
+                <div class="field"><span class="field-label">Temperature</span><div class="ui-stepper" id="llm-temp" data-min="0" data-max="1.5" data-step="0.1" data-value="0.3"></div></div>
+                <div class="switch-row span-2" style="padding-top: 22px;">
+                  <button type="button" class="ui-switch" id="llm-use-social" role="switch" aria-checked="true"></button>
+                  <span>Use LLM to craft clip titles, descriptions, and hashtags</span>
+                </div>
+              </div>
+
+              <div>
+                <h3 class="card-title" style="font-size: 13.5px; margin-bottom: 8px;">Cloud API Keys (0600 workspace/llm_keys.json)</h3>
+                <div class="stack-col" style="gap: 8px;">
+                  <div class="llm-provider-card">
+                    <div><strong>Gemini</strong><div class="mono dim-text" style="font-size: 11px;" id="llm-key-status-gemini">not set</div></div>
+                    <input type="text" id="llm-gemini-model" class="mono" placeholder="gemini-2.5-flash" />
+                    <input type="password" id="llm-key-gemini" placeholder="Enter new Gemini API key" autocomplete="off" />
+                    <button type="button" class="btn btn-ghost btn-xs" data-clear-key="gemini">Clear</button>
+                  </div>
+
+                  <div class="llm-provider-card">
+                    <div><strong>Groq</strong><div class="mono dim-text" style="font-size: 11px;" id="llm-key-status-groq">not set</div></div>
+                    <input type="text" id="llm-groq-model" class="mono" placeholder="llama-3.3-70b-versatile" />
+                    <input type="password" id="llm-key-groq" placeholder="Enter new Groq API key" autocomplete="off" />
+                    <button type="button" class="btn btn-ghost btn-xs" data-clear-key="groq">Clear</button>
+                  </div>
+
+                  <div class="llm-provider-card">
+                    <div><strong>OpenAI-compatible</strong><div class="mono dim-text" style="font-size: 11px;" id="llm-key-status-openai_compat">not set</div></div>
+                    <input type="text" id="llm-openai-model" class="mono" placeholder="gpt-4o-mini" />
+                    <input type="password" id="llm-key-openai_compat" placeholder="Enter new API key" autocomplete="off" />
+                    <button type="button" class="btn btn-ghost btn-xs" data-clear-key="openai_compat">Clear</button>
+                  </div>
+                </div>
+
+                <label class="field" style="margin-top: 10px;">
+                  <span class="field-label">OpenAI-compatible base URL</span>
+                  <input type="text" id="llm-openai-url" class="mono" />
+                </label>
+              </div>
+
+              <div style="border-top: 1px solid var(--border-card); padding-top: 12px;">
+                <h3 class="card-title" style="font-size: 13.5px; margin-bottom: 8px;">Local Ollama</h3>
+                <div class="grid-2">
+                  <label class="field"><span class="field-label">Ollama endpoint URL</span><input type="text" id="llm-ollama-url" class="mono" /></label>
+                  <label class="field"><span class="field-label">Ollama model</span><input type="text" id="llm-ollama-model" class="mono" /></label>
+                </div>
+              </div>
+
+              <p class="helper-text" id="llm-test-result"></p>
+            </div>
+          </div>
+
+          <!-- Sub-tab: Pipeline & Audio Defaults -->
+          <div id="set-pane-defaults" class="narrow-container" hidden>
+            <div class="studio-card stack-col">
+              <div class="card-head" style="margin-bottom: 0;">
+                <div>
+                  <h2 class="card-title">Pipeline, Audio &amp; Encoding Defaults</h2>
+                  <p class="helper-text">Updates config.json surgically while keeping credentials, fonts, and layouts untouched.</p>
+                </div>
+                <button type="button" class="btn btn-primary btn-sm" id="cfg-pipeline-save-btn">Save Defaults</button>
+              </div>
+
+              <div class="grid-3">
+                <div class="field"><span class="field-label">Min clip seconds</span><div class="ui-stepper" id="cfg-min-sec" data-min="5" data-max="120" data-step="5" data-value="25"></div></div>
+                <div class="field"><span class="field-label">Max clip seconds</span><div class="ui-stepper" id="cfg-max-sec" data-min="15" data-max="180" data-step="5" data-value="60"></div></div>
+                <div class="field"><span class="field-label">End pad seconds</span><div class="ui-stepper" id="cfg-end-pad" data-min="0" data-max="3" data-step="0.1" data-value="0.8"></div></div>
+                <div class="field"><span class="field-label">Target LUFS</span><div class="ui-stepper" id="cfg-target-lufs" data-min="-24" data-max="-8" data-step="0.5" data-value="-14.0"></div></div>
+                <div class="field"><span class="field-label">True peak (dB)</span><div class="ui-stepper" id="cfg-true-peak" data-min="-6" data-max="0" data-step="0.5" data-value="-1.5"></div></div>
+                <div class="field"><span class="field-label">Silence threshold (dB)</span><div class="ui-stepper" id="cfg-sil-db" data-min="-60" data-max="-15" data-step="1" data-value="-35"></div></div>
+                <div class="field"><span class="field-label">Min silence (s)</span><div class="ui-stepper" id="cfg-sil-sec" data-min="0.15" data-max="3.0" data-step="0.05" data-value="0.65"></div></div>
+                <div class="field"><span class="field-label">High-pass filter (Hz)</span><div class="ui-stepper" id="cfg-highpass" data-min="20" data-max="200" data-step="5" data-value="75"></div></div>
+                <div class="field"><span class="field-label">Cover JPEG quality</span><div class="ui-stepper" id="cfg-cover-q" data-min="60" data-max="100" data-step="1" data-value="94"></div></div>
+                <div class="field"><span class="field-label">NVENC CQ</span><div class="ui-stepper" id="cfg-nvenc-cq" data-min="14" data-max="34" data-step="1" data-value="23"></div></div>
+                <div class="field"><span class="field-label">x264 CRF</span><div class="ui-stepper" id="cfg-x264-crf" data-min="14" data-max="34" data-step="1" data-value="20"></div></div>
+                <label class="field"><span class="field-label">Audio bitrate</span><input type="text" id="cfg-audio-br" class="mono" /></label>
+              </div>
+
+              <div class="toggles-grid">
+                <div class="switch-row"><button type="button" class="ui-switch" id="cfg-two-pass" role="switch" aria-checked="true"></button><span>Two-pass EBU R128 loudnorm</span></div>
+                <div class="switch-row"><button type="button" class="ui-switch" id="cfg-prefer-nvenc" role="switch" aria-checked="true"></button><span>Prefer NVIDIA NVENC hardware encoding</span></div>
+                <div class="switch-row"><button type="button" class="ui-switch" id="cfg-cover-enabled" role="switch" aria-checked="true"></button><span>Generate personalized 9:16 covers</span></div>
+                <div class="switch-row"><button type="button" class="ui-switch" id="cfg-cover-attach" role="switch" aria-checked="true"></button><span>Embed cover as MP4 attached_pic</span></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-tab: Workspace & Maintenance -->
+          <div id="set-pane-storage" class="narrow-container" hidden>
+            <div class="studio-card stack-col">
+              <div class="card-head" style="margin-bottom: 0;">
+                <div>
+                  <h2 class="card-title">Workspace Cache &amp; Storage</h2>
+                  <p class="helper-text">Clear intermediate media safely. OAuth tokens, API keys, queues, and creator profiles are permanently shielded.</p>
+                </div>
+                <span class="pill-badge tone-amber mono" id="ws-cache-total">0 B</span>
+              </div>
+
+              <div class="storage-list" id="ws-cache-list"></div>
+
+              <div class="card-actions">
+                <button type="button" class="btn btn-danger-soft btn-sm" id="ws-clear-cache-btn">Clear Workspace Cache</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="ws-clean-batch-btn">Clean Batch Media Cache</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="ws-refresh-cache-btn">Refresh</button>
+              </div>
+
+              <div style="border-top: 1px solid var(--border-card); padding-top: 12px;">
+                <h3 class="card-title" style="font-size: 13px; margin-bottom: 8px;">Shielded Persistent State</h3>
+                <div class="card-actions" style="flex-wrap: wrap;" id="ws-protected-list"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- ================================================================
+           Docked Collapsible Console Drawer (42px idle, auto-expands on run)
+           ================================================================ -->
+      <section class="console-drawer" id="console-drawer" aria-label="Pipeline console">
+        <div class="console-bar">
+          <div class="console-bar-left" id="console-toggle-area" title="Toggle console drawer">
+            <span class="status-dot" id="console-status-dot"></span>
+            <span class="console-title">Console</span>
+            <span class="pill-badge" id="console-state-badge" style="height: 21px; font-size: 11.5px;">Idle</span>
+            <span class="console-preview-line mono" id="console-last-line">Ready</span>
+          </div>
+          <div class="console-bar-right">
+            <div class="switch-row" style="font-size: 12px;">
+              <button type="button" class="ui-switch is-sm" id="console-autoscroll" role="switch" aria-checked="true"></button>
+              <span>Auto-scroll</span>
+            </div>
+            <button type="button" class="btn btn-ghost btn-xs" id="console-copy-btn">Copy</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="console-clear-btn">Clear</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="console-expand-btn" aria-label="Expand console">
+              <svg class="console-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M4 10L8 6L12 10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div class="console-well mono" id="console-lines" role="log" aria-live="polite"></div>
+      </section>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+
+  <script type="module" src="/static/js/main.js"></script>
+</body>
+</html>
