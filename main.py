@@ -78,6 +78,25 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="Text file containing one URL or local video path per line (blank lines and # comments ignored)",
     )
+    p.add_argument(
+        "--cookies-from-browser",
+        metavar="BROWSER",
+        default=None,
+        help="Read yt-dlp cookies from a local browser (e.g. chrome, chromium, brave, firefox, edge; "
+             "overrides config.json -> download.cookies_from_browser)",
+    )
+    p.add_argument(
+        "--cookies-file",
+        metavar="PATH",
+        default=None,
+        help="Path to a Netscape cookies.txt file for yt-dlp (overrides config.json -> download.cookies_file)",
+    )
+    p.add_argument(
+        "--time-range",
+        metavar="START-END",
+        default=None,
+        help="Download/trim only a partial range, e.g. 00:10:00-00:40:00, 10:00-40:00, or 60-180",
+    )
     p.add_argument("--lang", default="en", action=_TrackExplicitAction, help="Transcription language (default: en)")
     p.add_argument("--mode", choices=clip_finder.MODES, default="auto", action=_TrackExplicitAction,
                    help="Clip selection: auto = local audio+text highlight detector, no LLM needed (default); "
@@ -558,6 +577,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 
     urls = collect_video_sources(args, parser)
     is_batch = len(urls) >= 2
+    download_kwargs = _resolve_download_kwargs(args, cfg)
 
     if args.preview_split:
         if is_batch:
@@ -566,13 +586,13 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             print(f"[main] batch --preview-split: previewing first video (1/{len(urls)}): {first_label}")
             preview_src = preview_ws / "source.mp4"
             if args.force or not preview_src.exists():
-                downloader.download_video(first_url, preview_ws, args.force)
+                downloader.download_video(first_url, preview_ws, args.force, **download_kwargs)
         else:
             single_url = urls[0] if urls else None
             preview_ws = workspace
             preview_src = source
             if single_url and (args.force or not preview_src.exists()):
-                downloader.download_video(single_url, workspace, args.force)
+                downloader.download_video(single_url, workspace, args.force, **download_kwargs)
         if not preview_src.exists():
             parser.error("--preview-split needs workspace/source.mp4 (pass --url once to download it)")
         at = clip_finder.parse_hms(args.preview_at) if args.preview_at else None
@@ -628,6 +648,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             min_score=min_score,
             want_publish=want_publish,
             publish_interval=publish_interval,
+            download_kwargs=download_kwargs,
         )
 
     single_url = urls[0] if urls else None
@@ -638,7 +659,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 clips_json.replace(workspace / "clips.previous.json")
                 clip_finder.clear_clips_meta(workspace)
                 print("[main] moved the old clips.json to clips.previous.json")
-            downloader.run(single_url, workspace, args.force)
+            downloader.run(single_url, workspace, args.force, **download_kwargs)
         elif source.exists():
             print("[main] no --url given, reusing workspace/source.mp4")
             downloader.extract_audio(source, workspace / "audio.wav", args.force)
@@ -870,6 +891,28 @@ def _execute_publish(
     return ok
 
 
+def _resolve_download_kwargs(args: argparse.Namespace, cfg: dict) -> dict:
+    """Resolve cookies and optional time-range settings from CLI flags and config.json -> download."""
+    dcfg = cfg.get("download") if isinstance(cfg.get("download"), dict) else {}
+    browser = (
+        args.cookies_from_browser
+        if args.cookies_from_browser is not None
+        else str(dcfg.get("cookies_from_browser") or "").strip()
+    )
+    cookies_file = (
+        args.cookies_file
+        if args.cookies_file is not None
+        else str(dcfg.get("cookies_file") or "").strip()
+    )
+    time_range = downloader.parse_time_range(args.time_range) if args.time_range else None
+    return {
+        "cookies_from_browser": browser or None,
+        "cookies_file": cookies_file or None,
+        "time_range": time_range,
+        "force_keyframes_at_cuts": bool(dcfg.get("force_keyframes_at_cuts", False)),
+    }
+
+
 def _run_batch(
     *,
     urls: list[str],
@@ -884,6 +927,7 @@ def _run_batch(
     min_score: float,
     want_publish: bool,
     publish_interval: float | None,
+    download_kwargs: dict | None = None,
 ) -> int:
     """Process 2+ videos in isolated workspace/batch/<key>/ folders with collision-free output stems."""
     total = len(urls)
@@ -917,7 +961,7 @@ def _run_batch(
                         v_clips.replace(video_ws / "clips.previous.json")
                         clip_finder.clear_clips_meta(video_ws)
                         print("[main] moved previous clips.json to clips.previous.json")
-                    downloader.run(url, video_ws, args.force)
+                    downloader.run(url, video_ws, args.force, **(download_kwargs or {}))
 
                 if "transcribe" in steps:
                     transcriber.transcribe(video_ws, cfg["whisper"], args.lang, args.force)

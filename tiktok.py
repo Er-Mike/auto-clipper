@@ -36,6 +36,7 @@ from clip_finder import (
     normalize_hashtags,
     read_clips,
 )
+import oauth_secrets
 from renderer import write_post_files
 
 AUTH_URL = "https://www.tiktok.com/v2/auth/authorize/"
@@ -54,6 +55,7 @@ POST_MODES = ("direct", "inbox")
 AUTH_FILENAME = "tiktok_auth.json"
 QUEUE_FILENAME = "tiktok_queue.json"
 QUEUE_LOCK_FILENAME = ".queue.lock"
+OAUTH_SECRETS_FILENAME = oauth_secrets.SECRETS_FILENAME
 TERMINAL_PUBLISHED_STATUSES = ("PUBLISH_COMPLETE", "SEND_TO_USER_INBOX")
 ACTIVE_QUEUE_STATUSES = ("pending", "uploading")
 
@@ -187,6 +189,13 @@ def load_auth(workspace: Path) -> dict | None:
         return None
 
 
+oauth_secrets_path = oauth_secrets.secrets_path
+load_oauth_secrets = oauth_secrets.load_oauth_secrets
+save_oauth_secrets = oauth_secrets.save_oauth_secrets
+resolve_tiktok_credentials = oauth_secrets.resolve_tiktok_credentials
+_sanitize_error = oauth_secrets.sanitize_error
+
+
 def _pkce_pair() -> tuple[str, str]:
     """(code_verifier, code_challenge) for TikTok Login Kit for Desktop.
 
@@ -215,22 +224,21 @@ def _open_browser(url: str) -> None:
         pass
 
 
-def _require_credentials(tcfg: dict) -> tuple[str, str, str]:
-    client_key = str(tcfg.get("client_key") or "").strip()
-    client_secret = str(tcfg.get("client_secret") or "").strip()
-    redirect_uri = str(tcfg.get("redirect_uri") or "http://127.0.0.1:8765/callback/").strip()
+def _require_credentials(tcfg: dict, workspace: Path | str | None = None) -> tuple[str, str, str]:
+    client_key, client_secret, redirect_uri = resolve_tiktok_credentials(tcfg, workspace=workspace)
     if not client_key or not client_secret:
         raise RuntimeError(
             "TikTok API credentials are not configured yet.\n"
             "  1. Create an app at https://developers.tiktok.com/ with 'Login Kit' and 'Content Posting API'\n"
             "     (enable scopes: user.info.basic, video.publish, video.upload).\n"
             f"  2. Register the Redirect URI: {redirect_uri}\n"
-            "  3. Set tiktok.client_key and tiktok.client_secret in config.json (or via the GUI 'TikTok Setup' button)."
+            f"  3. Set TIKTOK_CLIENT_KEY / TIKTOK_CLIENT_SECRET env vars or save credentials in workspace/{OAUTH_SECRETS_FILENAME} "
+            "(via the GUI Publish -> TikTok tab)."
         )
     return client_key, client_secret, redirect_uri
 
 
-def _extract_api_error(data: dict, fallback: str) -> str:
+def _extract_api_error(data: dict, fallback: str, secrets_to_mask: tuple[str, ...] = ()) -> str:
     err = data.get("error")
     if isinstance(err, dict):
         code = err.get("code", "")
@@ -238,12 +246,12 @@ def _extract_api_error(data: dict, fallback: str) -> str:
             msg = err.get("message") or ""
             log_id = err.get("log_id") or ""
             suffix = f" (log_id={log_id})" if log_id else ""
-            return f"{code}: {msg}{suffix}".strip(": ")
+            return _sanitize_error(f"{code}: {msg}{suffix}".strip(": "), secrets_to_mask)
         return ""
     if isinstance(err, str) and err:
         desc = data.get("error_description") or data.get("message") or ""
-        return f"{err}: {desc}".strip(": ")
-    return fallback
+        return _sanitize_error(f"{err}: {desc}".strip(": "), secrets_to_mask)
+    return _sanitize_error(fallback, secrets_to_mask) if fallback else ""
 
 
 def fetch_creator_info(access_token: str) -> dict:
@@ -302,24 +310,30 @@ def refresh_access_token(workspace: Path, cfg: dict) -> dict:
     saved = load_auth(workspace)
     if not saved or not saved.get("refresh_token"):
         raise RuntimeError("No TikTok refresh_token found — connect your TikTok account first (--tiktok-connect).")
-    client_key, client_secret, _ = _require_credentials(cfg.get("tiktok", {}))
-    resp = requests.post(
-        TOKEN_URL,
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-        data={
-            "client_key": client_key,
-            "client_secret": client_secret,
-            "grant_type": "refresh_token",
-            "refresh_token": saved["refresh_token"],
-        },
-        timeout=25,
-    )
+    client_key, client_secret, _ = _require_credentials(cfg.get("tiktok", {}), workspace=workspace)
+    refresh_tok = str(saved["refresh_token"])
+    try:
+        resp = requests.post(
+            TOKEN_URL,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            data={
+                "client_key": client_key,
+                "client_secret": client_secret,
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_tok,
+            },
+            timeout=25,
+        )
+    except requests.RequestException as exc:
+        raise RuntimeError(
+            f"TikTok token refresh network error ({_sanitize_error(str(exc), (client_key, client_secret, refresh_tok))})"
+        ) from exc
     try:
         token_data = resp.json()
     except ValueError as exc:
         raise RuntimeError(f"TikTok token refresh returned non-JSON (HTTP {resp.status_code})") from exc
     if resp.status_code != 200 or "access_token" not in token_data:
-        err = _extract_api_error(token_data, f"HTTP {resp.status_code}")
+        err = _extract_api_error(token_data, f"HTTP {resp.status_code}", (client_key, client_secret, refresh_tok))
         raise RuntimeError(
             f"TikTok token refresh failed ({err}). The saved login is no longer valid: run "
             "`./venv/bin/python main.py --tiktok-connect` (or click 'Connect TikTok' in the GUI) to log in again."
@@ -367,7 +381,7 @@ def preflight_publish(workspace: Path, cfg: dict, refresh: bool = True) -> TikTo
     With refresh=True an expiring access token is refreshed now, so a dead refresh token is reported
     immediately instead of after download/transcribe/render. Raises RuntimeError with an actionable message.
     """
-    _require_credentials(cfg.get("tiktok", {}))
+    _require_credentials(cfg.get("tiktok", {}), workspace=workspace)
     saved = load_auth(workspace)
     if not saved:
         raise RuntimeError(
@@ -384,7 +398,7 @@ def preflight_publish(workspace: Path, cfg: dict, refresh: bool = True) -> TikTo
 def connect_account(workspace: Path, cfg: dict, timeout_seconds: int = 240) -> TikTokAccount:
     """Run local browser OAuth 2.0 + PKCE flow and store tokens in workspace/tiktok_auth.json."""
     tcfg = cfg.get("tiktok", {})
-    client_key, client_secret, redirect_uri = _require_credentials(tcfg)
+    client_key, client_secret, redirect_uri = _require_credentials(tcfg, workspace=workspace)
 
     parsed = urlparse(redirect_uri)
     if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost"):
@@ -488,25 +502,30 @@ def connect_account(workspace: Path, cfg: dict, timeout_seconds: int = 240) -> T
         raise RuntimeError(f"TikTok authorization failed: {result['error']} ({result.get('error_description', '')})")
 
     print("[tiktok] authorization code received, exchanging for access token...")
-    resp = requests.post(
-        TOKEN_URL,
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-        data={
-            "client_key": client_key,
-            "client_secret": client_secret,
-            "code": result["code"],
-            "grant_type": "authorization_code",
-            "redirect_uri": redirect_uri,
-            "code_verifier": verifier,
-        },
-        timeout=25,
-    )
+    try:
+        resp = requests.post(
+            TOKEN_URL,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            data={
+                "client_key": client_key,
+                "client_secret": client_secret,
+                "code": result["code"],
+                "grant_type": "authorization_code",
+                "redirect_uri": redirect_uri,
+                "code_verifier": verifier,
+            },
+            timeout=25,
+        )
+    except requests.RequestException as exc:
+        raise RuntimeError(
+            f"TikTok token exchange network error: {_sanitize_error(str(exc), (client_key, client_secret, result['code']))}"
+        ) from exc
     try:
         token_data = resp.json()
     except ValueError as exc:
         raise RuntimeError(f"TikTok token endpoint returned invalid JSON (HTTP {resp.status_code})") from exc
     if resp.status_code != 200 or "access_token" not in token_data:
-        err = _extract_api_error(token_data, f"HTTP {resp.status_code}")
+        err = _extract_api_error(token_data, f"HTTP {resp.status_code}", (client_key, client_secret, result["code"]))
         raise RuntimeError(f"TikTok token exchange failed: {err}")
 
     now = time.time()
@@ -566,8 +585,7 @@ def disconnect_account(workspace: Path, cfg: dict) -> bool:
         p.unlink(missing_ok=True)
         return False
     tcfg = cfg.get("tiktok", {})
-    client_key = str(tcfg.get("client_key") or "").strip()
-    client_secret = str(tcfg.get("client_secret") or "").strip()
+    client_key, client_secret, _ = resolve_tiktok_credentials(tcfg, workspace=workspace)
     if client_key and client_secret and saved.get("access_token"):
         try:
             requests.post(
@@ -619,7 +637,7 @@ def _upload_binary_chunks(upload_url: str, mp4_path: Path, video_size: int, chun
             if resp.status_code not in (200, 201, 206):
                 raise RuntimeError(
                     f"TikTok chunk upload failed on chunk {idx + 1}/{total_chunks}: "
-                    f"HTTP {resp.status_code} {resp.text[:240]}"
+                    f"HTTP {resp.status_code} {_sanitize_error(resp.text)}"
                 )
     print()
 
@@ -755,7 +773,9 @@ def publish_single_video(
     publish_id = str(data.get("publish_id") or "")
     upload_url = str(data.get("upload_url") or "")
     if not publish_id or not upload_url:
-        raise RuntimeError(f"TikTok publish init returned incomplete data: {resp_json}")
+        raise RuntimeError(
+            f"TikTok publish init returned incomplete data: {_sanitize_error(json.dumps(resp_json), (access_token,))}"
+        )
 
     _upload_binary_chunks(upload_url, item.mp4_path, video_size, chunk_size, total_chunks)
     final_status = _poll_publish_status(access_token, publish_id)
@@ -1468,7 +1488,8 @@ def publish_clips(
             if interval_sec == 0 and idx + 1 < len(queued_entries):
                 time.sleep(11.0)
         except (RuntimeError, OSError, ValueError, requests.RequestException) as exc:
-            err_str = str(exc)
+            tt_key, tt_secret, _ = resolve_tiktok_credentials(tcfg, workspace=workspace)
+            err_str = _sanitize_error(str(exc), (tt_key, tt_secret))
             print(f"[tiktok] FAILED {entry['file']}: {err_str}")
 
             def _mark_failed(qd: dict, eid: str = entry_id, err: str = err_str) -> None:

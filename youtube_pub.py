@@ -23,7 +23,13 @@ import webbrowser
 
 import requests
 
+import oauth_secrets
 from tiktok import PostItem
+
+OAUTH_SECRETS_FILENAME = oauth_secrets.SECRETS_FILENAME
+oauth_secrets_path = oauth_secrets.secrets_path
+load_oauth_secrets = oauth_secrets.load_oauth_secrets
+save_oauth_secrets = oauth_secrets.save_oauth_secrets
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 AUTH_FILENAME = "youtube_auth.json"
@@ -125,23 +131,16 @@ def load_auth(workspace: Path) -> dict | None:
         return None
 
 
-def _sanitize_error(text: str, secrets_to_mask: tuple[str, ...] = ()) -> str:
-    cleaned = str(text or "").strip()
-    for sec in secrets_to_mask:
-        if sec:
-            cleaned = cleaned.replace(sec, "[REDACTED]")
-    cleaned = re.sub(r"(?i)(access_token|refresh_token|client_secret|bearer)\s*[:=]\s*\S+", r"\1=[REDACTED]", cleaned)
-    return cleaned[:320]
+_sanitize_error = oauth_secrets.sanitize_error
+resolve_youtube_credentials = oauth_secrets.resolve_youtube_credentials
 
 
-def _require_client_creds(cfg: dict) -> tuple[str, str, str]:
-    ycfg = youtube_cfg(cfg)
-    client_id = (os.environ.get("YOUTUBE_CLIENT_ID") or str(ycfg.get("client_id") or "")).strip()
-    client_secret = (os.environ.get("YOUTUBE_CLIENT_SECRET") or str(ycfg.get("client_secret") or "")).strip()
-    redirect_uri = str(ycfg.get("redirect_uri") or DEFAULT_REDIRECT_URI).strip()
+def _require_client_creds(cfg: dict, workspace: Path | str | None = None) -> tuple[str, str, str]:
+    client_id, client_secret, redirect_uri = resolve_youtube_credentials(cfg, workspace=workspace)
     if not client_id:
         raise RuntimeError(
-            "[youtube] Missing youtube.client_id in config.json (or YOUTUBE_CLIENT_ID env var). "
+            f"[youtube] Missing YouTube OAuth Client ID (set YOUTUBE_CLIENT_ID env var or save in "
+            f"workspace/{OAUTH_SECRETS_FILENAME} via GUI Publish -> YouTube Shorts). "
             "Create a Google Cloud OAuth 2.0 Client ID (Desktop or Web app with redirect URI "
             f"{DEFAULT_REDIRECT_URI}) and enable YouTube Data API v3."
         )
@@ -212,7 +211,7 @@ def connect_account(
     timeout: float = 180.0,
 ) -> YouTubeAccount:
     """Connect a YouTube channel via OAuth 2.0 + PKCE on local callback server and save workspace/youtube_auth.json (0600)."""
-    client_id, client_secret, redirect_uri = _require_client_creds(cfg)
+    client_id, client_secret, redirect_uri = _require_client_creds(cfg, workspace=workspace)
     parsed = urllib.parse.urlparse(redirect_uri)
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or 8766
@@ -300,11 +299,16 @@ def connect_account(
     if client_secret:
         token_payload["client_secret"] = client_secret
 
-    resp = requests.post(TOKEN_URL, data=token_payload, timeout=25)
+    try:
+        resp = requests.post(TOKEN_URL, data=token_payload, timeout=25)
+    except requests.RequestException as exc:
+        raise RuntimeError(
+            f"[youtube] Token exchange network error: {_sanitize_error(str(exc), (client_id, client_secret, code))}"
+        ) from exc
     if resp.status_code != 200:
         raise RuntimeError(
             f"[youtube] Token exchange failed (HTTP {resp.status_code}): "
-            f"{_sanitize_error(resp.text, (client_secret, code))}"
+            f"{_sanitize_error(resp.text, (client_id, client_secret, code))}"
         )
     tok = resp.json()
     access_token = str(tok.get("access_token") or "")
@@ -345,7 +349,7 @@ def refresh_access_token(workspace: Path, cfg: dict) -> dict:
     if not auth or not auth.get("refresh_token"):
         raise RuntimeError("[youtube] Not connected or missing refresh_token (run --youtube-connect)")
 
-    client_id, client_secret, _ = _require_client_creds(cfg)
+    client_id, client_secret, _ = _require_client_creds(cfg, workspace=workspace)
     payload = {
         "client_id": client_id,
         "refresh_token": str(auth["refresh_token"]),
@@ -354,11 +358,17 @@ def refresh_access_token(workspace: Path, cfg: dict) -> dict:
     if client_secret:
         payload["client_secret"] = client_secret
 
-    resp = requests.post(TOKEN_URL, data=payload, timeout=25)
+    try:
+        resp = requests.post(TOKEN_URL, data=payload, timeout=25)
+    except requests.RequestException as exc:
+        raise RuntimeError(
+            f"[youtube] Token refresh network error: "
+            f"{_sanitize_error(str(exc), (client_id, client_secret, str(auth['refresh_token'])))}"
+        ) from exc
     if resp.status_code != 200:
         raise RuntimeError(
             f"[youtube] Token refresh failed (HTTP {resp.status_code}): "
-            f"{_sanitize_error(resp.text, (client_secret, str(auth['refresh_token'])))}"
+            f"{_sanitize_error(resp.text, (client_id, client_secret, str(auth['refresh_token'])))}"
         )
     tok = resp.json()
     new_access = str(tok.get("access_token") or "")

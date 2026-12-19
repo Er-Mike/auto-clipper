@@ -3,6 +3,12 @@
     "workspace": "workspace",
     "output": "output"
   },
+  "download": {
+    "_note": "Optional yt-dlp browser cookies (to bypass YouTube bot checks / age gates) and partial download settings.",
+    "cookies_from_browser": "",
+    "cookies_file": "",
+    "force_keyframes_at_cuts": false
+  },
   "whisper": {
     "_note": "small.en is fast and CPU-friendly. Heavier English options: medium.en, large-v3-turbo.",
     "model": "small.en",
@@ -255,8 +261,8 @@
   },
   "tiktok": {
     "_note": "TikTok Content Posting API v2 (https://developers.tiktok.com/). Add Login Kit + Content Posting API (scopes: user.info.basic, video.publish, video.upload). OAuth tokens are stored locally in workspace/tiktok_auth.json.",
-    "client_key": "sbawrjp3vbtztfigid",
-    "client_secret": "pXCL0JmqcwKj0by0COS7JG5cgE8MJ5VP",
+    "client_key": "",
+    "client_secret": "",
     "redirect_uri": "http://127.0.0.1:8765/callback/",
     "post_mode": "direct",
     "privacy_level": "PUBLIC_TO_EVERYONE",

@@ -55,6 +55,7 @@ export function getPipelineFormPayload(overrides = {}) {
     split_preset: getSelectValue("pipe-split-preset") || "cam_bottom_left",
     profile: getSelectValue("top-profile-select") || "",
     only: ($("pipe-only")?.value || "").trim(),
+    time_range: ($("pipe-time-range")?.value || "").trim(),
     normalize_audio: getSwitch("pipe-normalize"),
     cut_silences: getSwitch("pipe-cut-silences"),
     pause_for_review: getSwitch("pipe-pause-review"),

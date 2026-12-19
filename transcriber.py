@@ -42,11 +42,28 @@ def _preload_cuda_libs() -> None:
                     pass
 
 
+def resolve_whisper_model(model_name: str, lang: str) -> tuple[str, bool]:
+    """Strip the English-only '.en' suffix when transcribing non-English languages."""
+    model = (model_name or "").strip()
+    norm_lang = (lang or "en").strip().lower()
+    if norm_lang not in ("en", "english") and model.endswith(".en") and len(model) > 3:
+        return model[:-3], True
+    return model, False
+
+
 def _run(audio: Path, cfg: dict, lang: str, device: str, compute_type: str):
     from faster_whisper import WhisperModel
 
-    print(f"[transcribe] loading {cfg['model']} on {device} ({compute_type})")
-    model = WhisperModel(cfg["model"], device=device, compute_type=compute_type)
+    raw_model = str(cfg["model"])
+    model_name, switched = resolve_whisper_model(raw_model, lang)
+    if switched:
+        print(
+            f"[transcribe] model '{raw_model}' is English-only; "
+            f"automatically switching to multilingual '{model_name}' for lang='{lang}'"
+        )
+
+    print(f"[transcribe] loading {model_name} on {device} ({compute_type})")
+    model = WhisperModel(model_name, device=device, compute_type=compute_type)
     segments, info = model.transcribe(
         str(audio),
         language=lang,  # fixed language: no auto-detection pass

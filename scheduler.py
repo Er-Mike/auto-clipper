@@ -26,6 +26,8 @@ from typing import Iterator
 import requests
 
 from clip_finder import compose_tiktok_caption, normalize_hashtags
+import oauth_secrets
+import publisher
 import tiktok
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -42,16 +44,21 @@ PROTECTED_FILENAMES = frozenset(
         tiktok.AUTH_FILENAME,
         tiktok.QUEUE_FILENAME,
         tiktok.QUEUE_LOCK_FILENAME,
+        oauth_secrets.SECRETS_FILENAME,
         "youtube_auth.json",
         "instagram_auth.json",
-        "publish_queue.json",
-        ".publish_queue.lock",
+        publisher.MULTI_QUEUE_FILENAME,
+        publisher.MULTI_QUEUE_LOCK_FILENAME,
         "llm_keys.json",
         "creator_profiles.json",
         TICK_LOCK_FILENAME,
         SCHEDULER_LOG_FILENAME,
     }
 )
+ALL_TERMINAL_PUBLISHED_STATUSES = frozenset(tiktok.TERMINAL_PUBLISHED_STATUSES) | frozenset(
+    publisher.TERMINAL_PUBLISHED_STATUSES
+)
+UNRESOLVED_QUEUE_STATUSES = frozenset({"pending", "uploading", "failed"})
 HEAVY_BATCH_GLOBS = ("source.*", "audio.wav", "temp_clip_*.mp4", "_tmp_cover_*.mp4")
 TRANSIENT_ERROR_TOKENS = (
     "timeout",
@@ -423,7 +430,9 @@ def run_queue_tick(
                 ws, cfg, post_item, post_mode=mode, privacy_level=privacy
             )
         except Exception as exc:
-            err_msg = str(exc).strip() or exc.__class__.__name__
+            tt_key, tt_secret, _ = tiktok.resolve_tiktok_credentials(tcfg, workspace=ws)
+            raw_err = str(exc).strip() or exc.__class__.__name__
+            err_msg = tiktok._sanitize_error(raw_err, (tt_key, tt_secret))
             new_attempts = int(chosen_snapshot.get("attempts", 0)) + 1
             transient = _is_transient_error(exc)
 
@@ -901,8 +910,30 @@ def scan_batch_media_caches(workspace: Path) -> tuple[int, int]:
     return folders, total_bytes
 
 
-def _is_batch_dir_completed(bdir: Path, schedule: list[dict], keep_batch_days: float, now: float) -> bool:
-    """True when all queued clips for bdir are published (or expired past keep_batch_days with 0 active items)."""
+def _entry_matches_batch_dir(entry: dict, bdir_resolved: str, stem_prefix: str) -> bool:
+    src = str(entry.get("source_batch_dir") or "").strip()
+    if src:
+        if src == bdir_resolved:
+            return True
+        try:
+            if str(Path(src).expanduser().resolve()) == bdir_resolved:
+                return True
+        except OSError:
+            pass
+    if stem_prefix and str(entry.get("file") or "").startswith(f"{stem_prefix}_"):
+        return True
+    return False
+
+
+def _is_batch_dir_completed(
+    bdir: Path,
+    schedule: list[dict],
+    keep_batch_days: float,
+    now: float,
+    multi_schedule: list[dict] | None = None,
+) -> bool:
+    """True when zero active/failed items exist across ALL queues (TikTok, YouTube, Instagram)
+    and either all queued platforms reached terminal published status or keep_batch_days has elapsed."""
     bdir_resolved = str(bdir.resolve())
     stem_prefix = ""
     meta_file = bdir / ".batch_meta.json"
@@ -913,18 +944,20 @@ def _is_batch_dir_completed(bdir: Path, schedule: list[dict], keep_batch_days: f
         except (OSError, ValueError):
             pass
 
-    matching = [
-        e
-        for e in schedule
-        if e.get("source_batch_dir") == bdir_resolved
-        or (stem_prefix and str(e.get("file") or "").startswith(f"{stem_prefix}_"))
-    ]
+    combined: list[tuple[str, dict]] = []
+    for e in schedule:
+        if isinstance(e, dict) and _entry_matches_batch_dir(e, bdir_resolved, stem_prefix):
+            plat = str(e.get("platform") or "tiktok").strip().lower()
+            combined.append((plat, e))
+    for e in multi_schedule or ():
+        if isinstance(e, dict) and _entry_matches_batch_dir(e, bdir_resolved, stem_prefix):
+            plat = str(e.get("platform") or "").strip().lower() or "multi"
+            combined.append((plat, e))
 
-    if any(e.get("status") in ("pending", "uploading", "failed") for e in matching):
+    if any(str(e.get("status") or "") in UNRESOLVED_QUEUE_STATUSES for _, e in combined):
         return False
 
-    published_matching = [e for e in matching if e.get("status") in tiktok.TERMINAL_PUBLISHED_STATUSES]
-    if published_matching:
+    if combined:
         clips_json = bdir / "clips.json"
         expected_count = 1
         if clips_json.is_file():
@@ -934,8 +967,23 @@ def _is_batch_dir_completed(bdir: Path, schedule: list[dict], keep_batch_days: f
                     expected_count = len(raw_clips)
             except (OSError, ValueError):
                 pass
-        published_files = {str(e.get("file") or "") for e in published_matching}
-        if len(published_files) >= expected_count:
+
+        by_platform: dict[str, list[dict]] = {}
+        for plat, entry in combined:
+            by_platform.setdefault(plat, []).append(entry)
+
+        all_platforms_complete = True
+        for plat_entries in by_platform.values():
+            published_files = {
+                str(e.get("file") or "")
+                for e in plat_entries
+                if str(e.get("status") or "") in ALL_TERMINAL_PUBLISHED_STATUSES
+                and str(e.get("file") or "")
+            }
+            if len(published_files) < expected_count:
+                all_platforms_complete = False
+                break
+        if all_platforms_complete:
             return True
 
     if keep_batch_days > 0:
@@ -959,7 +1007,7 @@ def clean_batch_media_caches(
 ) -> tuple[int, int, list[str]]:
     """Safely delete heavy media files (source.mp4, audio.wav, temp_clip_*.mp4) inside workspace/batch/<id>/.
 
-    Preserves transcripts, clips.json, output/*, workspace/tiktok_auth.json, and workspace/tiktok_queue.json.
+    Preserves transcripts, clips.json, output/*, and all protected auth/queue/secret/profile files.
     Returns (cleaned_folder_count, freed_bytes, cleaned_folder_names).
     """
     ws = _resolve_ws(workspace)
@@ -969,7 +1017,9 @@ def clean_batch_media_caches(
 
     keep_days = float(mcfg.get("keep_batch_days", 7))
     qdata = get_queue_snapshot(ws, cfg, output=output)
-    schedule: list[dict] = qdata.get("schedule", [])
+    tt_schedule: list[dict] = qdata.get("schedule", [])
+    mp_data = publisher.get_multi_queue_snapshot(ws)
+    mp_schedule: list[dict] = mp_data.get("schedule", [])
     now = time.time()
 
     batch_root = ws / "batch"
@@ -983,7 +1033,9 @@ def clean_batch_media_caches(
             heavy = _heavy_files_in_batch_dir(bdir)
             if not heavy:
                 continue
-            if not manual and not _is_batch_dir_completed(bdir, schedule, keep_days, now):
+            if not manual and not _is_batch_dir_completed(
+                bdir, tt_schedule, keep_days, now, multi_schedule=mp_schedule
+            ):
                 continue
 
             folder_freed = 0

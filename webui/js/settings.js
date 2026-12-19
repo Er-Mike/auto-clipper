@@ -41,6 +41,18 @@ export function hydrateSettings(boot) {
   setSelectOptions("pf-hook-pos", options.hook_positions, "top_safe");
   setSelectOptions("pf-wm-pos", options.watermark_positions, "top_left_safe");
   setSelectOptions("llm-provider", options.llm_providers, config.llm?.provider || "auto");
+  setSelectOptions(
+    "cfg-cookies-browser",
+    options.cookie_browsers || [
+      { value: "", label: "None" },
+      { value: "chrome", label: "chrome" },
+      { value: "chromium", label: "chromium" },
+      { value: "brave", label: "brave" },
+      { value: "firefox", label: "firefox" },
+      { value: "edge", label: "edge" },
+    ],
+    config.download?.cookies_from_browser || ""
+  );
 
   renderProfilesList();
   const initial =
@@ -237,6 +249,10 @@ function fillPipelineDefaults(config) {
   const audio = config.audio || {};
   const enc = config.encode || {};
   const cov = config.cover || {};
+  const dl = config.download || {};
+
+  setSelectValue("cfg-cookies-browser", dl.cookies_from_browser || "");
+  if ($("cfg-cookies-file")) $("cfg-cookies-file").value = dl.cookies_file || "";
 
   setStepper("cfg-min-sec", clips.min_seconds ?? 25);
   setStepper("cfg-max-sec", clips.max_seconds ?? 60);
@@ -473,6 +489,10 @@ export function initSettingsView(ctx) {
             enabled: getSwitch("cfg-cover-enabled"),
             attach_to_mp4: getSwitch("cfg-cover-attach"),
             jpeg_quality: Math.round(getStepper("cfg-cover-q") || 94),
+          },
+          download: {
+            cookies_from_browser: getSelectValue("cfg-cookies-browser") || "",
+            cookies_file: ($("cfg-cookies-file")?.value || "").trim(),
           },
         },
       });

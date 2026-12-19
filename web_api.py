@@ -27,8 +27,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import clip_finder
+import downloader
 import instagram_pub
 import llm_client
+import oauth_secrets
 import profiles
 import publisher
 import renderer
@@ -59,7 +61,15 @@ COUNT_MODE_OPTIONS = [
     {"value": "fixed", "label": "Fixed (exact)"},
 ]
 LANGUAGE_OPTIONS = ["en", "it"]
-WHISPER_MODEL_OPTIONS = ["small.en", "medium.en", "large-v3-turbo"]
+WHISPER_MODEL_OPTIONS = ["small.en", "small", "medium.en", "medium", "large-v3-turbo"]
+COOKIE_BROWSER_OPTIONS = [
+    {"value": "", "label": "None"},
+    {"value": "chrome", "label": "chrome"},
+    {"value": "chromium", "label": "chromium"},
+    {"value": "brave", "label": "brave"},
+    {"value": "firefox", "label": "firefox"},
+    {"value": "edge", "label": "edge"},
+]
 PUBLISH_INTERVAL_OPTIONS = [
     {"value": "0m", "label": "Immediate (0m)"},
     {"value": "15m", "label": "15 min"},
@@ -92,21 +102,7 @@ IG_HOSTING_OPTIONS = [
 ]
 VIDEO_EXTENSIONS = frozenset({".mp4", ".mkv", ".mov", ".webm", ".m4v", ".avi", ".flv", ".ts"})
 
-PROTECTED_WORKSPACE_FILES = frozenset(
-    {
-        tiktok.AUTH_FILENAME,
-        tiktok.QUEUE_FILENAME,
-        tiktok.QUEUE_LOCK_FILENAME,
-        youtube_pub.AUTH_FILENAME,
-        instagram_pub.AUTH_FILENAME,
-        "publish_queue.json",
-        ".publish_queue.lock",
-        llm_client.KEYS_FILENAME,
-        profiles.PROFILES_FILENAME,
-        scheduler.TICK_LOCK_FILENAME,
-        scheduler.SCHEDULER_LOG_FILENAME,
-    }
-)
+PROTECTED_WORKSPACE_FILES = scheduler.PROTECTED_FILENAMES
 
 TOKEN_SPLIT_RE = re.compile(r"(\r\n|\n|\r)")
 BATCH_PROGRESS_RE = re.compile(r"\[batch\s+(\d+)/(\d+)\]")
@@ -166,13 +162,7 @@ def _output_dir(cfg: dict[str, Any] | None = None) -> Path:
     return p if p.is_absolute() else (ROOT / p)
 
 
-def _mask_secret_hint(value: str | None) -> str:
-    s = (value or "").strip()
-    if not s:
-        return ""
-    if len(s) <= 4:
-        return "••••"
-    return f"••••{s[-4:]}"
+_mask_secret_hint = oauth_secrets.mask_hint
 
 
 def _parse_only_check(text: str) -> None:
@@ -202,12 +192,18 @@ def _protected_workspace_paths(workspace: Path) -> set[Path]:
     return {
         tiktok.auth_path(workspace).resolve(),
         tiktok.queue_path(workspace).resolve(),
+        (workspace / tiktok.QUEUE_LOCK_FILENAME).resolve(),
+        (workspace / oauth_secrets.SECRETS_FILENAME).resolve(),
+        oauth_secrets.secrets_path(workspace).resolve(),
         (workspace / youtube_pub.AUTH_FILENAME).resolve(),
         (workspace / instagram_pub.AUTH_FILENAME).resolve(),
-        (workspace / "publish_queue.json").resolve(),
+        (workspace / publisher.MULTI_QUEUE_FILENAME).resolve(),
+        (workspace / publisher.MULTI_QUEUE_LOCK_FILENAME).resolve(),
         (workspace / llm_client.KEYS_FILENAME).resolve(),
         llm_client.keys_path(workspace).resolve(),
         profiles.profiles_path(workspace).resolve(),
+        (workspace / scheduler.TICK_LOCK_FILENAME).resolve(),
+        (workspace / scheduler.SCHEDULER_LOG_FILENAME).resolve(),
     }
 
 
@@ -331,11 +327,19 @@ def _safe_config_snapshot(cfg: dict[str, Any], ws: Path) -> dict[str, Any]:
     tcfg = cfg.get("tiktok", {})
     ycfg = cfg.get("youtube", {})
     icfg = cfg.get("instagram", {})
+    tt_key, tt_secret, tt_redirect = oauth_secrets.resolve_tiktok_credentials(tcfg, workspace=ws)
+    yt_client_id, yt_secret, yt_redirect = oauth_secrets.resolve_youtube_credentials(cfg, workspace=ws)
     ig_auth = instagram_pub.load_auth(ws)
     lcfg = cfg.get("llm", {})
     ocfg = cfg.get("ollama", {})
+    dcfg = cfg.get("download", {}) if isinstance(cfg.get("download"), dict) else {}
 
     return {
+        "download": {
+            "cookies_from_browser": str(dcfg.get("cookies_from_browser") or ""),
+            "cookies_file": str(dcfg.get("cookies_file") or ""),
+            "force_keyframes_at_cuts": bool(dcfg.get("force_keyframes_at_cuts", False)),
+        },
         "whisper": copy.deepcopy(cfg.get("whisper", {})),
         "clips": copy.deepcopy(cfg.get("clips", {})),
         "audio": copy.deepcopy(cfg.get("audio", {})),
@@ -363,11 +367,11 @@ def _safe_config_snapshot(cfg: dict[str, Any], ws: Path) -> dict[str, Any]:
             "key_statuses": {p: llm_client.key_status(ws, p) for p in llm_client.CLOUD_PROVIDERS},
         },
         "tiktok": {
-            "has_client_key": bool((tcfg.get("client_key") or "").strip()),
-            "client_key_hint": _mask_secret_hint(tcfg.get("client_key")),
-            "has_client_secret": bool((tcfg.get("client_secret") or "").strip()),
-            "client_secret_hint": _mask_secret_hint(tcfg.get("client_secret")),
-            "redirect_uri": tcfg.get("redirect_uri", "http://127.0.0.1:8765/callback/"),
+            "has_client_key": bool(tt_key),
+            "client_key_hint": _mask_secret_hint(tt_key),
+            "has_client_secret": bool(tt_secret),
+            "client_secret_hint": _mask_secret_hint(tt_secret),
+            "redirect_uri": tt_redirect,
             "post_mode": tcfg.get("post_mode", "direct"),
             "privacy_level": tcfg.get("privacy_level", "PUBLIC_TO_EVERYONE"),
             "auto_fallback_self_only": bool(tcfg.get("auto_fallback_self_only", True)),
@@ -381,10 +385,12 @@ def _safe_config_snapshot(cfg: dict[str, Any], ws: Path) -> dict[str, Any]:
             "default_hashtags": list(tcfg.get("default_hashtags", ["fyp", "viral", "foryou", "clips"])),
         },
         "youtube": {
-            "client_id": (ycfg.get("client_id") or "").strip(),
-            "has_client_secret": bool((ycfg.get("client_secret") or "").strip()),
-            "client_secret_hint": _mask_secret_hint(ycfg.get("client_secret")),
-            "redirect_uri": ycfg.get("redirect_uri", youtube_pub.DEFAULT_REDIRECT_URI),
+            "client_id": _mask_secret_hint(yt_client_id),
+            "has_client_id": bool(yt_client_id),
+            "client_id_hint": _mask_secret_hint(yt_client_id),
+            "has_client_secret": bool(yt_secret),
+            "client_secret_hint": _mask_secret_hint(yt_secret),
+            "redirect_uri": yt_redirect,
             "privacy_status": ycfg.get("privacy_status", "public"),
             "category_id": str(ycfg.get("category_id", "24")),
             "made_for_kids": bool(ycfg.get("made_for_kids", False)),
@@ -728,6 +734,7 @@ class RunPipelineRequest(BaseModel):
     split_preset: str = "cam_bottom_left"
     profile: str = ""
     only: str = ""
+    time_range: str = ""
     normalize_audio: bool = True
     cut_silences: bool = False
     pause_for_review: bool = False
@@ -748,6 +755,7 @@ class WhisperConfigRequest(BaseModel):
 
 
 class PipelineConfigRequest(BaseModel):
+    download: dict[str, Any] | None = None
     whisper: dict[str, Any] | None = None
     clips: dict[str, Any] | None = None
     audio: dict[str, Any] | None = None
@@ -834,7 +842,7 @@ class TikTokConfigRequest(BaseModel):
 
 
 class YouTubeConfigRequest(BaseModel):
-    client_id: str = ""
+    client_id: str | None = None
     client_secret: str | None = None
     redirect_uri: str = youtube_pub.DEFAULT_REDIRECT_URI
     privacy_status: str = "public"
@@ -970,6 +978,7 @@ def api_bootstrap() -> dict[str, Any]:
             "count_modes": COUNT_MODE_OPTIONS,
             "languages": LANGUAGE_OPTIONS,
             "whisper_models": WHISPER_MODEL_OPTIONS,
+            "cookie_browsers": COOKIE_BROWSER_OPTIONS,
             "publish_intervals": PUBLISH_INTERVAL_OPTIONS,
             "tiktok_modes": list(tiktok.POST_MODES),
             "tiktok_privacy": list(tiktok.PRIVACY_LEVELS),
@@ -1204,6 +1213,12 @@ def _build_main_command(req: RunPipelineRequest) -> tuple[list[str], bool, bool]
 
     if req.only.strip():
         cmd.extend(["--only", req.only.strip()])
+    if req.time_range.strip():
+        try:
+            downloader.parse_time_range(req.time_range.strip())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        cmd.extend(["--time-range", req.time_range.strip()])
     if not req.normalize_audio:
         cmd.append("--no-loudnorm")
     cmd.append("--cut-silences" if req.cut_silences else "--no-cut-silences")
@@ -1788,14 +1803,35 @@ def api_publish_status() -> dict[str, Any]:
 
 @app.post("/api/publish/config/tiktok")
 def api_save_tiktok_config(req: TikTokConfigRequest) -> dict[str, Any]:
-    """Surgically update config.json -> tiktok, preserving secrets if omitted/blank."""
+    """Surgically update non-secret config.json -> tiktok fields and persist secrets in workspace/oauth_secrets.json (0600)."""
+    prior_cfg = _load_config()
+    ws = _workspace_dir(prior_cfg)
+    stored_tt = oauth_secrets.load_oauth_secrets(ws).get("tiktok", {})
+    legacy_tt = prior_cfg.get("tiktok", {}) if isinstance(prior_cfg.get("tiktok"), dict) else {}
+
+    tt_key_update: str | None = None
+    if req.client_key is not None and req.client_key.strip() and not req.client_key.strip().startswith("••••"):
+        tt_key_update = req.client_key.strip()
+    elif not stored_tt.get("client_key") and str(legacy_tt.get("client_key") or "").strip():
+        tt_key_update = str(legacy_tt["client_key"]).strip()
+
+    tt_secret_update: str | None = None
+    if req.client_secret is not None and req.client_secret.strip() and not req.client_secret.strip().startswith("••••"):
+        tt_secret_update = req.client_secret.strip()
+    elif not stored_tt.get("client_secret") and str(legacy_tt.get("client_secret") or "").strip():
+        tt_secret_update = str(legacy_tt["client_secret"]).strip()
+
+    if tt_key_update is not None or tt_secret_update is not None:
+        oauth_secrets.save_oauth_secrets(
+            ws,
+            tiktok_client_key=tt_key_update,
+            tiktok_client_secret=tt_secret_update,
+        )
 
     def _apply(raw: dict[str, Any]) -> None:
         tcfg = raw.setdefault("tiktok", {})
-        if req.client_key is not None and req.client_key.strip():
-            tcfg["client_key"] = req.client_key.strip()
-        if req.client_secret is not None and req.client_secret.strip():
-            tcfg["client_secret"] = req.client_secret.strip()
+        tcfg["client_key"] = ""
+        tcfg["client_secret"] = ""
         tcfg["redirect_uri"] = req.redirect_uri.strip() or "http://127.0.0.1:8765/callback/"
         tcfg["post_mode"] = req.post_mode if req.post_mode in tiktok.POST_MODES else "direct"
         tcfg["privacy_level"] = req.privacy_level if req.privacy_level in tiktok.PRIVACY_LEVELS else "PUBLIC_TO_EVERYONE"
@@ -1812,17 +1848,43 @@ def api_save_tiktok_config(req: TikTokConfigRequest) -> dict[str, Any]:
             tcfg["default_hashtags"] = tags
 
     cfg = _mutate_config(_apply)
-    ws = _workspace_dir(cfg)
     return {"ok": True, "config": _safe_config_snapshot(cfg, ws)["tiktok"]}
 
 
 @app.post("/api/publish/config/youtube")
 def api_save_youtube_config(req: YouTubeConfigRequest) -> dict[str, Any]:
+    """Surgically update non-secret config.json -> youtube fields and persist secrets in workspace/oauth_secrets.json (0600)."""
+    prior_cfg = _load_config()
+    ws = _workspace_dir(prior_cfg)
+    stored_yt = oauth_secrets.load_oauth_secrets(ws).get("youtube", {})
+    legacy_yt = prior_cfg.get("youtube", {}) if isinstance(prior_cfg.get("youtube"), dict) else {}
+
+    yt_id_update: str | None = None
+    if req.client_id is not None:
+        cleaned_id = req.client_id.strip()
+        if not cleaned_id.startswith("••••"):
+            yt_id_update = cleaned_id
+    elif not stored_yt.get("client_id") and str(legacy_yt.get("client_id") or "").strip():
+        yt_id_update = str(legacy_yt["client_id"]).strip()
+
+    yt_secret_update: str | None = None
+    if req.client_secret is not None and req.client_secret.strip() and not req.client_secret.strip().startswith("••••"):
+        yt_secret_update = req.client_secret.strip()
+    elif not stored_yt.get("client_secret") and str(legacy_yt.get("client_secret") or "").strip():
+        yt_secret_update = str(legacy_yt["client_secret"]).strip()
+
+    if yt_id_update is not None or yt_secret_update is not None:
+        if not (yt_id_update == "" and yt_secret_update is None and not oauth_secrets.secrets_path(ws).exists()):
+            oauth_secrets.save_oauth_secrets(
+                ws,
+                youtube_client_id=yt_id_update,
+                youtube_client_secret=yt_secret_update,
+            )
+
     def _apply(raw: dict[str, Any]) -> None:
         ycfg = raw.get("youtube") if isinstance(raw.get("youtube"), dict) else {}
-        ycfg["client_id"] = req.client_id.strip()
-        if req.client_secret is not None and req.client_secret.strip():
-            ycfg["client_secret"] = req.client_secret.strip()
+        ycfg["client_id"] = ""
+        ycfg["client_secret"] = ""
         ycfg["redirect_uri"] = req.redirect_uri.strip() or youtube_pub.DEFAULT_REDIRECT_URI
         ycfg["privacy_status"] = req.privacy_status if req.privacy_status in youtube_pub.PRIVACY_STATUSES else "public"
         ycfg["category_id"] = req.category_id.strip() or "24"
@@ -1833,7 +1895,6 @@ def api_save_youtube_config(req: YouTubeConfigRequest) -> dict[str, Any]:
         raw["youtube"] = ycfg
 
     cfg = _mutate_config(_apply)
-    ws = _workspace_dir(cfg)
     return {"ok": True, "config": _safe_config_snapshot(cfg, ws)["youtube"]}
 
 
@@ -1906,7 +1967,7 @@ def api_publish_verify(platform: str) -> dict[str, Any]:
                 return {"ok": False, "message": "Missing Instagram User ID or Access Token."}
             return {"ok": True, "message": f"Verified Instagram account: {acc.label} (hosting: {acc.hosting_mode})"}
     except Exception as exc:
-        return {"ok": False, "message": str(exc)}
+        return {"ok": False, "message": tiktok._sanitize_error(str(exc))}
     raise HTTPException(status_code=400, detail="Unknown platform.")
 
 
@@ -2033,10 +2094,20 @@ def api_config_whisper(req: WhisperConfigRequest) -> dict[str, Any]:
     return {"ok": True, "model": model}
 
 
+@app.get("/api/config")
+def api_get_config() -> dict[str, Any]:
+    """Return UI-safe configuration snapshot (zero raw secrets)."""
+    cfg = _load_config()
+    ws = _workspace_dir(cfg)
+    return {"config": _safe_config_snapshot(cfg, ws)}
+
+
+@app.post("/api/config")
 @app.post("/api/config/pipeline")
 def api_config_pipeline(req: PipelineConfigRequest) -> dict[str, Any]:
     """Surgically update non-secret pipeline sections (never touches tiktok/youtube/instagram)."""
     allowed_sections = {
+        "download": ("cookies_from_browser", "cookies_file", "force_keyframes_at_cuts"),
         "whisper": ("model", "language", "beam_size", "vad_min_silence_ms"),
         "clips": ("count_mode", "auto_min_score", "auto_allow_zero", "min_seconds", "max_seconds", "max_clips", "end_pad_seconds"),
         "audio": ("normalize", "target_lufs", "true_peak_db", "lra", "two_pass_loudnorm", "highpass_hz", "cut_silences", "silence_threshold_db", "min_silence_seconds"),
@@ -2051,7 +2122,16 @@ def api_config_pipeline(req: PipelineConfigRequest) -> dict[str, Any]:
                 target = raw.setdefault(sec, {})
                 for k in keys:
                     if k in incoming:
-                        target[k] = incoming[k]
+                        val = incoming[k]
+                        if sec == "download" and k == "cookies_from_browser":
+                            val = str(val or "").strip().lower()
+                            if val not in downloader.BROWSER_COOKIE_OPTIONS:
+                                val = ""
+                        elif sec == "download" and k == "cookies_file":
+                            val = str(val or "").strip()
+                        elif sec == "download" and k == "force_keyframes_at_cuts":
+                            val = bool(val)
+                        target[k] = val
 
     cfg = _mutate_config(_apply)
     ws = _workspace_dir(cfg)

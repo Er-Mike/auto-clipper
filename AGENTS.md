@@ -24,18 +24,20 @@ The pipeline is divided into **5 sequential steps** orchestrated by `main.py` (p
 > Automatic publishing to TikTok is already configured and working. **Any update, refactoring, fix, or new feature in any part of the repository MUST NEVER alter, reset, invalidate, or break the TikTok configuration, authentication, or publishing flow**, avoiding forcing the user to reconfigure apps, credentials, or accounts on every change.
 
 ### 2.1 Untouchable `config.json` -> `"tiktok"` Configuration
-- **No overwrite/reset**: never overwrite, empty, clear, rename, or remove any key in the `"tiktok"` block of `config.json` (`client_key`, `client_secret`, `redirect_uri`, `post_mode`, `privacy_level`, `auto_fallback_self_only`, `disable_comment`, `disable_duet`, `disable_stitch`, `publish_interval_minutes`, `auto_post_after_render`, `censor_profanity_in_caption`, `max_hashtags`, `default_hashtags`).
+- **No overwrite/reset**: never overwrite, empty, clear, rename, or remove any non-secret setting in the `"tiktok"` block of `config.json` (`redirect_uri`, `post_mode`, `privacy_level`, `auto_fallback_self_only`, `disable_comment`, `disable_duet`, `disable_stitch`, `publish_interval_minutes`, `auto_post_after_render`, `censor_profanity_in_caption`, `max_hashtags`, `default_hashtags`). Keep the schema keys `tiktok.client_key`, `tiktok.client_secret`, `youtube.client_id`, and `youtube.client_secret` set to `""` in `config.json` — **`config.json` must never store plaintext OAuth keys or secrets**.
 - **Surgical edits only**: any update to `config.json` (by agents, automated scripts, or GUI) must follow a **read-modify-write** pattern that preserves the existing `"tiktok"` object completely and bit-for-bit, unless the user explicitly asks to change TikTok settings.
 - **Fixed OAuth parameters**: never change the default value of `redirect_uri` (`http://127.0.0.1:8765/callback/`) or the `SCOPES` constant (`user.info.basic,video.publish,video.upload`) without an explicit user request. They must match exactly what is registered in the TikTok Developer Portal; changing them invalidates the OAuth flow and forces reconnecting the account.
-- **Secret protection**: never print in logs, hardcode in code or documentation, or commit `client_key`, `client_secret`, or OAuth tokens.
+- **Secret protection**: OAuth app credentials (`tiktok.client_key`, `tiktok.client_secret`, `youtube.client_id`, `youtube.client_secret`) live strictly in environment variables or `workspace/oauth_secrets.json` (mode `0600`). Never store them in `config.json`, print them in logs, hardcode them in code or documentation, or commit OAuth keys, secrets, or tokens.
 
 ### 2.2 Protected Persistent Local State in `workspace/`
 - **Untouchable files**:
+  - `workspace/oauth_secrets.json` — Contains local OAuth app credentials for TikTok (`client_key`, `client_secret`) and YouTube (`client_id`, `client_secret`) (permissions `0600`).
   - `workspace/tiktok_auth.json` — Contains `access_token`, `refresh_token`, `open_id`, and creator metadata (permissions `0600`).
   - `workspace/tiktok_queue.json` — Contains the history of already published clips (`history`) and the scheduled queue (`schedule`).
-  These two files **must never be deleted, emptied, moved, or overwritten** during pipeline runs, refactoring, debugging, or `workspace/` cleanups.
-- **No full wipe of `workspace/`**: never run `rm -rf workspace/`, `shutil.rmtree(workspace)`, or blind folder reset scripts. Any `workspace/` cleanup/reset function or command (in `downloader.py`, `main.py`, `gui.py`, or from the terminal) must **explicitly exclude** `tiktok_auth.json` and `tiktok_queue.json`.
-- **Name and path stability**: never rename `AUTH_FILENAME` (`"tiktok_auth.json"`) or `QUEUE_FILENAME` (`"tiktok_queue.json"`) or change their directory without an automatic backward-compatible migration of existing files.
+  - Also protect `workspace/youtube_auth.json`, `workspace/instagram_auth.json`, `workspace/publish_queue.json`, `workspace/llm_keys.json`, and `workspace/creator_profiles.json`.
+  These files **must never be deleted, emptied, moved, or overwritten** during pipeline runs, refactoring, debugging, or `workspace/` cleanups.
+- **No full wipe of `workspace/`**: never run `rm -rf workspace/`, `shutil.rmtree(workspace)`, or blind folder reset scripts. Any `workspace/` cleanup/reset function or command (in `downloader.py`, `main.py`, `web_api.py`, `scheduler.py`, `gui.py`, or from the terminal) must **explicitly exclude** `oauth_secrets.json`, `tiktok_auth.json`, `tiktok_queue.json`, and all other protected auth/key/profile files.
+- **Name and path stability**: never rename `OAUTH_SECRETS_FILENAME` (`"oauth_secrets.json"`), `AUTH_FILENAME` (`"tiktok_auth.json"`), or `QUEUE_FILENAME` (`"tiktok_queue.json"`) or change their directory without an automatic backward-compatible migration of existing files.
 - **No accidental disconnect**: never run `--tiktok-disconnect` or call `tiktok.disconnect_account()` during testing, verification, or troubleshooting.
 
 ### 2.3 Isolation and Compatibility of `tiktok.py`
@@ -82,6 +84,7 @@ auto-clipper/
 │   ├── transcript.txt           # "[HH:MM:SS - HH:MM:SS] text" lines for LLM and validation
 │   ├── clips.json               # Selected and validated clips ready for rendering
 │   ├── clips.previous.json      # Automatic backup of the previous clips.json
+│   ├── oauth_secrets.json       # Local OAuth app credentials for TikTok/YouTube (permissions 0600, PROTECTED)
 │   ├── tiktok_auth.json         # Locally saved TikTok OAuth 2.0 tokens (permissions 0600, PROTECTED)
 │   ├── tiktok_queue.json        # TikTok publish history and scheduled queue (PROTECTED)
 │   ├── prompts/prompt_XX.txt    # Chunked prompts for --mode manual
@@ -225,36 +228,40 @@ When modifying the codebase, **never violate** the following internal contracts:
   - New tuning parameters (thresholds, weights, dimensions, presets) should be added to `config.json` and read in code via `.get("key", default_value)` so as not to break pre-existing configuration files. Any explanatory notes in JSON use the `"_note"` key.
   - Any programmatic or manual edit to `config.json` must be **surgical** and leave the entire `"tiktok"` section intact.
 - **Repository Hygiene and Secrets**:
-  - Do not track or commit `venv/`, `__pycache__/`, `workspace/` (including `workspace/tiktok_auth.json`), or `output/`.
-  - Do not commit or expose real credentials from `config.json` (`tiktok.client_key`, `tiktok.client_secret`) or OAuth tokens in logs or snippets.
+  - Do not track or commit `venv/`, `__pycache__/`, `workspace/` (including `workspace/oauth_secrets.json` and `workspace/tiktok_auth.json`), or `output/`.
+  - `config.json` must never store plaintext OAuth keys or secrets (`tiktok.client_key`, `tiktok.client_secret`, `youtube.client_id`, `youtube.client_secret` remain `""`; store secrets in `workspace/oauth_secrets.json` with `0600` permissions or env vars). Never expose credentials or OAuth tokens in logs or snippets.
 
 ---
 
 ## 8. Verifying and Testing Changes
 
-The project does not currently use a separate unit test suite; before finishing any change, verify the work with these checks in the listed order:
+Before finishing any change, verify the work with these checks in the listed order:
 
 1. **Syntax and import check**:
    ```bash
-   ./venv/bin/python -m py_compile main.py gui.py downloader.py transcriber.py clip_finder.py reframer.py cover.py renderer.py tiktok.py
+   ./venv/bin/python -m py_compile oauth_secrets.py main.py gui.py web_api.py downloader.py transcriber.py clip_finder.py reframer.py cover.py renderer.py tiktok.py youtube_pub.py publisher.py scheduler.py
    ```
-2. **CLI smoke test (including TikTok flags)**:
+2. **Offline automated test suite (`unittest`)**:
+   ```bash
+   ./venv/bin/python -m unittest discover -s tests -v
+   ```
+3. **CLI smoke test (including download, TikTok, and multi-platform flags)**:
    ```bash
    ./venv/bin/python main.py --help
    ```
-3. **Non-destructive TikTok protection check**:
-   - If `config.json` was touched, verify with a **read-only** Python snippet that the file is valid JSON and that `tiktok.client_key`, `tiktok.client_secret`, and `tiktok.redirect_uri` are still present and non-empty (without printing their values).
+4. **Non-destructive TikTok protection check**:
+   - If `config.json` was touched, verify with a **read-only** Python snippet that the file is valid JSON, that `tiktok.client_key`, `tiktok.client_secret`, `youtube.client_id`, and `youtube.client_secret` remain `""` (never plaintext secrets in `config.json`), that `tiktok.redirect_uri` is intact, and that `workspace/oauth_secrets.json` (`0600`) still holds the non-empty TikTok OAuth keys (without printing their values).
    - If you want to verify the publishing flow after changes to `main.py`, `clip_finder.py`, `renderer.py`, or `gui.py`, use **exclusively** dry-run mode:
      ```bash
      ./venv/bin/python main.py --step publish --dry-run-tiktok
      ```
    - **Never** perform real uploads, `workspace/` resets, or `--tiktok-disconnect` during tests.
-4. **Quick layout/geometry test (if touching `reframer.py` or `config.json`)**:
+5. **Quick layout/geometry test (if touching `reframer.py` or `config.json`)**:
    ```bash
    ./venv/bin/python main.py --layout split --preview-split
    ./venv/bin/python main.py --layout smart_split --only 1 --preview-split
    ```
-5. **End-to-end test on a single clip and covers (if `workspace/` is already populated)**:
+6. **End-to-end test on a single clip and covers (if `workspace/` is already populated)**:
    ```bash
    ./venv/bin/python main.py --step cover --only 1 --layout smart_split
    ./venv/bin/python main.py --step render --only 1 --layout smart_face

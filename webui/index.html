@@ -257,6 +257,10 @@
                         <span class="field-label">Clip filter (--only)</span>
                         <input type="text" id="pipe-only" class="mono" placeholder="e.g. 1,3-4" />
                       </div>
+                      <div class="field">
+                        <span class="field-label">Time Range (--time-range)</span>
+                        <input type="text" id="pipe-time-range" class="mono" placeholder="00:10:00-00:40:00" />
+                      </div>
                     </div>
 
                     <div class="toggles-grid">
@@ -1211,6 +1215,20 @@
                 <div class="switch-row"><button type="button" class="ui-switch" id="cfg-prefer-nvenc" role="switch" aria-checked="true"></button><span>Prefer NVIDIA NVENC hardware encoding</span></div>
                 <div class="switch-row"><button type="button" class="ui-switch" id="cfg-cover-enabled" role="switch" aria-checked="true"></button><span>Generate personalized 9:16 covers</span></div>
                 <div class="switch-row"><button type="button" class="ui-switch" id="cfg-cover-attach" role="switch" aria-checked="true"></button><span>Embed cover as MP4 attached_pic</span></div>
+              </div>
+
+              <div style="border-top: 1px solid var(--border-card); padding-top: 12px;">
+                <h3 class="card-title" style="font-size: 13.5px; margin-bottom: 8px;">Download &amp; Browser Cookies</h3>
+                <div class="grid-2">
+                  <div class="field">
+                    <span class="field-label">Browser Cookies</span>
+                    <div class="ui-select" id="cfg-cookies-browser"></div>
+                  </div>
+                  <label class="field">
+                    <span class="field-label">Cookies File</span>
+                    <input type="text" id="cfg-cookies-file" class="mono" placeholder="/path/to/cookies.txt" />
+                  </label>
+                </div>
               </div>
             </div>
           </div>
