@@ -1,0 +1,4 @@
+venv/
+workspace/
+output/
+__pycache__/
