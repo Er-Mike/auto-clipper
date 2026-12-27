@@ -205,6 +205,13 @@ export function getSelectValue(id) {
   return st ? st.value : "";
 }
 
+export function hasSelectOption(id, val) {
+  const st = ensureSelect(id);
+  if (!st) return false;
+  const strVal = String(val ?? "");
+  return st.items.some((i) => i.value === strVal);
+}
+
 // =========================================================================
 // 2. Action Popover Menu (e.g., Single Steps ▾)
 // =========================================================================

@@ -52,6 +52,8 @@ PROTECTED_FILENAMES = frozenset(
         publisher.MULTI_QUEUE_LOCK_FILENAME,
         "llm_keys.json",
         "creator_profiles.json",
+        "config.local.json",
+        "ui_state.json",
         TICK_LOCK_FILENAME,
         SCHEDULER_LOG_FILENAME,
     }

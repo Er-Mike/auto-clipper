@@ -13,15 +13,78 @@ import {
   setSelectOptions,
   getSelectValue,
   setSelectValue,
+  hasSelectOption,
   getSwitch,
   setSwitch,
   getStepper,
   setStepper,
 } from "./components.js?v=20261227";
 import { getPipelineFormPayload, renderPipelinePlatformDots } from "./pipeline.js?v=20261227";
+import { updateUiState } from "./ui_state.js?v=20261227";
 
 let loadedBufferChannels = [];
 let pubBufferToggleTouched = false;
+let pubIntervalTouched = false;
+const VALID_PUBLISH_TABS = new Set(["queue", "buffer", "tiktok", "youtube", "instagram"]);
+
+function getSelectedPlatformsFromPublish() {
+  const plats = [];
+  if (getSwitch("pub-use-tiktok")) plats.push("tiktok");
+  if (getSwitch("pub-use-youtube")) plats.push("youtube");
+  if (getSwitch("pub-use-instagram")) plats.push("instagram");
+  if (getSwitch("pub-use-buffer")) plats.push("buffer");
+  return plats;
+}
+
+export function switchPublishSubtab(tab, { silent = false } = {}) {
+  if (!VALID_PUBLISH_TABS.has(tab)) return;
+  const subtabButtons = Array.from(document.querySelectorAll("#pub-subtabs .pill-opt[data-pub-tab]"));
+  for (const btn of subtabButtons) {
+    const name = btn.dataset.pubTab;
+    btn.classList.toggle("is-active", name === tab);
+    const pane = $(`pub-pane-${name}`);
+    if (pane) pane.hidden = name !== tab;
+  }
+  if (!silent) {
+    updateUiState({ publish_tab: tab });
+  }
+}
+
+export function hydratePublishUiState(uiState = {}, { resetTouched = false } = {}) {
+  if (resetTouched) {
+    pubBufferToggleTouched = false;
+    pubIntervalTouched = false;
+  }
+  if (!uiState || typeof uiState !== "object") return;
+  if (typeof uiState.publish_tab === "string" && VALID_PUBLISH_TABS.has(uiState.publish_tab)) {
+    switchPublishSubtab(uiState.publish_tab, { silent: true });
+  }
+  if (Array.isArray(uiState.publish_platforms)) {
+    const set = new Set(uiState.publish_platforms);
+    setSwitch("pub-use-tiktok", set.has("tiktok"), true);
+    setSwitch("pub-use-youtube", set.has("youtube"), true);
+    setSwitch("pub-use-instagram", set.has("instagram"), true);
+    setSwitch("pub-use-buffer", set.has("buffer"), true);
+    pubBufferToggleTouched = true;
+  }
+  if (typeof uiState.publish_interval === "string" && hasSelectOption("pub-interval", uiState.publish_interval)) {
+    setSelectValue("pub-interval", uiState.publish_interval, true);
+    pubIntervalTouched = true;
+  }
+  if ($("pub-only")) $("pub-only").value = "";
+}
+
+export function resetPublishUiControls(config = {}) {
+  switchPublishSubtab("queue", { silent: true });
+  pubBufferToggleTouched = false;
+  pubIntervalTouched = false;
+  setSwitch("pub-use-tiktok", true, true);
+  setSwitch("pub-use-youtube", false, true);
+  setSwitch("pub-use-instagram", false, true);
+  setSwitch("pub-use-buffer", Boolean(config?.buffer?.enabled ?? false), true);
+  setSelectValue("pub-interval", intervalTokenFromMinutes(config?.tiktok?.publish_interval_minutes ?? 180), true);
+  if ($("pub-only")) $("pub-only").value = "";
+}
 
 const DEFAULT_BUFFER_MODES = [
   { value: "shareNow", label: "Share Now" },
@@ -309,7 +372,9 @@ function fillAccountForms(platforms, config = {}, bufferStatus = null) {
   setSwitch("acc-tt-fallback", Boolean(tt.auto_fallback_self_only));
   setSwitch("acc-tt-censor", Boolean(tt.censor_profanity_in_caption));
   setSwitch("acc-tt-autopost", Boolean(tt.auto_post_after_render));
-  setSelectValue("pub-interval", intervalTokenFromMinutes(tt.publish_interval_minutes ?? 180));
+  if (!pubIntervalTouched) {
+    setSelectValue("pub-interval", intervalTokenFromMinutes(tt.publish_interval_minutes ?? 180));
+  }
 
   // YouTube
   $("acc-yt-status").textContent = platforms?.youtube?.connected
@@ -365,20 +430,20 @@ function syncIgHostingBridge() {
 export function initPublishView(ctx) {
   // Pill sub-tabs (data-driven across all #pub-subtabs buttons -> #pub-pane-<tab>)
   const subtabButtons = Array.from(document.querySelectorAll("#pub-subtabs .pill-opt[data-pub-tab]"));
-  const switchPublishSubtab = (tab) => {
-    for (const btn of subtabButtons) {
-      const name = btn.dataset.pubTab;
-      btn.classList.toggle("is-active", name === tab);
-      const pane = $(`pub-pane-${name}`);
-      if (pane) pane.hidden = name !== tab;
-    }
-  };
   for (const btn of subtabButtons) {
     btn.addEventListener("click", () => switchPublishSubtab(btn.dataset.pubTab));
   }
 
-  $("pub-use-buffer").addEventListener("change", () => {
-    pubBufferToggleTouched = true;
+  for (const id of ["pub-use-tiktok", "pub-use-youtube", "pub-use-instagram", "pub-use-buffer"]) {
+    $(id).addEventListener("change", () => {
+      if (id === "pub-use-buffer") pubBufferToggleTouched = true;
+      updateUiState({ publish_platforms: getSelectedPlatformsFromPublish() });
+    });
+  }
+
+  $("pub-interval").addEventListener("change", (e) => {
+    pubIntervalTouched = true;
+    updateUiState({ publish_interval: e.detail.value });
   });
 
   $("pub-refresh-btn").addEventListener("click", () => refreshPublishView(ctx));

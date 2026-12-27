@@ -4,11 +4,17 @@ import { $, api, toast, formatBytes, bindInlineConfirm } from "./api.js?v=202612
 import {
   initAllCustomControls,
   setSelectOptions,
+  setSelectValue,
+  hasSelectOption,
   getSwitch,
+  setSwitch,
 } from "./components.js?v=20261227";
 import {
   initPipelineView,
   hydratePipeline,
+  hydratePipelineUiState,
+  collectPipelineUiState,
+  resetPipelineUiControls,
   applyProfileDefaultsToForm,
   updatePipelineRunnerUI,
   updatePipelineWorkspaceBadges,
@@ -16,15 +22,38 @@ import {
   switchPipelineStageTab,
 } from "./pipeline.js?v=20261227";
 import { initReviewView, refreshReviewView } from "./review.js?v=20261227";
-import { initClipsView, refreshClipsView, toggleClipsVideoPlayback } from "./clips.js?v=20261227";
-import { initPublishView, hydratePublishOptions, refreshPublishView } from "./publish.js?v=20261227";
+import {
+  initClipsView,
+  refreshClipsView,
+  toggleClipsVideoPlayback,
+  hydrateClipsUiState,
+  resetClipsUiControls,
+} from "./clips.js?v=20261227";
+import {
+  initPublishView,
+  hydratePublishOptions,
+  hydratePublishUiState,
+  resetPublishUiControls,
+  refreshPublishView,
+} from "./publish.js?v=20261227";
 import {
   initSettingsView,
   hydrateSettings,
+  hydrateSettingsUiState,
   switchSettingsSubtab,
   refreshStorageCache,
   requestProfilePreview,
 } from "./settings.js?v=20261227";
+import {
+  setHydrating,
+  getUiState,
+  fetchUiState,
+  updateUiState,
+  pruneUiStateKeys,
+  resetUiState,
+  mirrorQuickPrefs,
+  clearQuickPrefsMirror,
+} from "./ui_state.js?v=20261227";
 
 const VIEW_META = {
   pipeline: {
@@ -78,6 +107,10 @@ const ctx = {
     $("topbar-title").textContent = VIEW_META[viewName].title;
     $("topbar-sub").textContent = VIEW_META[viewName].sub;
 
+    if (!opts.silent) {
+      updateUiState({ active_view: viewName });
+    }
+
     if (viewName === "pipeline") {
       loadStageContent(ctx);
     } else if (viewName === "review") {
@@ -87,7 +120,7 @@ const ctx = {
     } else if (viewName === "publish") {
       refreshPublishView(ctx);
     } else if (viewName === "settings") {
-      if (opts.settingsTab) switchSettingsSubtab(opts.settingsTab);
+      if (opts.settingsTab) switchSettingsSubtab(opts.settingsTab, { silent: Boolean(opts.silent) });
       requestProfilePreview();
       refreshStorageCache(ctx);
     }
@@ -141,23 +174,107 @@ const ctx = {
 
   toggleConsole() {
     $("console-drawer").classList.toggle("is-expanded");
+    updateUiState({ console_open: $("console-drawer").classList.contains("is-expanded") });
+  },
+
+  async resetUiDefaults() {
+    try {
+      await resetUiState();
+      setHydrating(true);
+      try {
+        applyTheme("light", { persist: false, mirror: false });
+        if (!ctx.state.runner?.running) {
+          $("console-drawer").classList.remove("is-expanded");
+        }
+        setSwitch("console-autoscroll", true, true);
+        if (ctx.state.profiles) {
+          ctx.syncProfilesState(ctx.state.profiles);
+        }
+        resetPipelineUiControls(ctx.state);
+        resetPublishUiControls(ctx.state.config);
+        resetClipsUiControls();
+        window.history.replaceState(null, "", window.location.pathname);
+      } finally {
+        setHydrating(false);
+      }
+      await refreshStorageCache(ctx);
+      toast("UI preferences reset to defaults", "ok");
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  },
+
+  async resetSavedSettings() {
+    try {
+      await api("/api/config/local", { method: "DELETE" });
+      const boot = await api("/api/bootstrap");
+      const currentUi = getUiState();
+      setHydrating(true);
+      try {
+        ctx.state = boot;
+        ctx.syncProfilesState(boot.profiles);
+        hydrateSettings(boot);
+        hydratePipeline(boot, { skipStageLoad: true });
+        hydratePublishOptions(boot.options);
+
+        // Preserve non-config UI chrome preferences while letting factory config.json defaults take effect
+        const preservedUi = {
+          advanced_open: currentUi.advanced_open,
+          pipeline_stage_tab: currentUi.pipeline_stage_tab,
+          pause_for_review: currentUi.pause_for_review,
+          platforms: currentUi.platforms,
+        };
+        hydratePipelineUiState(preservedUi);
+        hydratePublishUiState(
+          {
+            publish_tab: currentUi.publish_tab,
+            publish_platforms: currentUi.publish_platforms,
+          },
+          { resetTouched: true }
+        );
+        ctx.updateSidebarStatusMeta();
+        ctx.updateTopCacheLabel(boot.workspace.cache_bytes);
+      } finally {
+        setHydrating(false);
+      }
+      // Drop config-backed overrides from ui_state.json so reload also reflects factory defaults
+      await pruneUiStateKeys([
+        "whisper_model",
+        "max_clips",
+        "min_score",
+        "count_mode",
+        "lang",
+        "split_preset",
+        "normalize_audio",
+        "cut_silences",
+        "auto_post",
+        "publish_every",
+        "publish_interval",
+      ]);
+      await refreshPublishView(ctx);
+      await refreshStorageCache(ctx);
+      toast("Saved settings reset to factory defaults (API keys, accounts, queues & profiles kept)", "ok");
+    } catch (err) {
+      toast(err.message, "err");
+    }
   },
 };
 
 // ---------------------------------------------------------------------------
 // Theme Switcher (Warm Cream default + Warm Espresso dark)
 // ---------------------------------------------------------------------------
-function applyTheme(theme) {
+function applyTheme(theme, { persist = true, mirror = true } = {}) {
   const clean = theme === "dark" ? "dark" : "light";
   document.documentElement.setAttribute("data-theme", clean);
-  try {
-    localStorage.setItem("autoclipper_theme", clean);
-  } catch {
-    // ignore storage restriction
+  if (mirror) {
+    mirrorQuickPrefs({ theme: clean });
   }
   document.querySelectorAll("[data-theme-pick]").forEach((btn) => {
     btn.classList.toggle("is-active", btn.dataset.themePick === clean);
   });
+  if (persist) {
+    updateUiState({ theme: clean });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -314,8 +431,10 @@ function connectRunnerStream() {
 // Application Bootstrap
 // ---------------------------------------------------------------------------
 async function bootStudio() {
-  // Hydrate theme button state
-  applyTheme(document.documentElement.getAttribute("data-theme") || "light");
+  setHydrating(true);
+
+  // Hydrate theme button state without triggering a save before API state loads
+  applyTheme(document.documentElement.getAttribute("data-theme") || "light", { persist: false, mirror: false });
   document.querySelectorAll("[data-theme-pick]").forEach((btn) => {
     btn.addEventListener("click", () => applyTheme(btn.dataset.themePick));
   });
@@ -351,6 +470,7 @@ async function bootStudio() {
       const found = (ctx.state.profiles?.items || []).find((p) => p.slug === slug);
       if (found) applyProfileDefaultsToForm(found);
       ctx.updateSidebarStatusMeta();
+      updateUiState({ profile: slug, ...collectPipelineUiState() });
       toast(found ? `Applied profile "${found.name}"` : "Using config.json defaults", "ok");
     } catch (err) {
       toast(err.message, "err");
@@ -370,6 +490,9 @@ async function bootStudio() {
   // Docked Console Drawer controls
   $("console-toggle-area").addEventListener("click", () => ctx.toggleConsole());
   $("console-expand-btn").addEventListener("click", () => ctx.toggleConsole());
+  $("console-autoscroll").addEventListener("change", (e) => {
+    updateUiState({ console_autoscroll: Boolean(e.detail.value) });
+  });
   $("console-clear-btn").addEventListener("click", async () => {
     await api("/api/runner/clear-log", { method: "POST" });
   });
@@ -399,14 +522,39 @@ async function bootStudio() {
     }
   });
 
-  // Fetch initial state & connect live SSE stream
+  // Fetch initial state & persisted UI state in parallel, then hydrate cleanly without save loops
   try {
-    const boot = await api("/api/bootstrap");
+    const [boot, savedUi] = await Promise.all([api("/api/bootstrap"), fetchUiState()]);
     ctx.state = boot;
     ctx.syncProfilesState(boot.profiles);
-    hydratePipeline(boot);
+    hydratePipeline(boot, { skipStageLoad: true });
     hydratePublishOptions(boot.options);
     hydrateSettings(boot);
+
+    // Apply persisted UI chrome & recurring control preferences with option validation
+    if (savedUi.theme === "dark" || savedUi.theme === "light") {
+      applyTheme(savedUi.theme, { persist: false, mirror: true });
+    } else if (!Object.keys(savedUi).length) {
+      applyTheme("light", { persist: false, mirror: false });
+    }
+    if (typeof savedUi.console_open === "boolean") {
+      $("console-drawer").classList.toggle("is-expanded", savedUi.console_open);
+    }
+    if (typeof savedUi.console_autoscroll === "boolean") {
+      setSwitch("console-autoscroll", savedUi.console_autoscroll, true);
+    }
+    if (typeof savedUi.profile === "string" && hasSelectOption("top-profile-select", savedUi.profile)) {
+      setSelectValue("top-profile-select", savedUi.profile, true);
+      if (ctx.state.profiles) ctx.state.profiles.active_slug = savedUi.profile;
+      const found = (boot.profiles?.items || []).find((p) => p.slug === savedUi.profile);
+      if (found) applyProfileDefaultsToForm(found);
+    }
+
+    hydratePipelineUiState(savedUi);
+    hydratePublishUiState(savedUi);
+    hydrateClipsUiState(savedUi);
+    hydrateSettingsUiState(savedUi);
+
     ctx.updateSidebarStatusMeta();
     ctx.updateTopCacheLabel(boot.workspace.cache_bytes);
 
@@ -414,14 +562,25 @@ async function bootStudio() {
     ctx.setNavBadge("clips", boot.workspace.rendered_count);
     ctx.setNavBadge("publish", boot.workspace.pending_queue_count);
 
-    connectRunnerStream();
-
     const hashView = window.location.hash.replace(/^#/, "").trim();
-    if (VIEW_META[hashView] && hashView !== "pipeline") {
-      ctx.navigate(hashView);
+    const initialView = VIEW_META[hashView]
+      ? hashView
+      : VIEW_META[savedUi.active_view]
+        ? savedUi.active_view
+        : "pipeline";
+
+    if (VIEW_META[savedUi.active_view]) {
+      mirrorQuickPrefs({ active_view: savedUi.active_view });
+    } else if (!Object.keys(savedUi).length) {
+      clearQuickPrefsMirror();
     }
+
+    ctx.navigate(initialView, { silent: true });
+    connectRunnerStream();
   } catch (err) {
     toast(`Failed to load workspace: ${err.message}`, "err", 6000);
+  } finally {
+    setHydrating(false);
   }
 }
 

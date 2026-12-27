@@ -256,7 +256,7 @@
   },
   "maintenance": {
     "_note": "Automatic cleanup of heavy source media (source.mp4, audio.wav, temp_clip_*.mp4) inside workspace/batch/<id>/ after all clips from that video finish publishing. Never touches output/, tiktok_auth.json, or tiktok_queue.json.",
-    "auto_clean_batch_cache": false,
+    "auto_clean_batch_cache": true,
     "keep_batch_days": 7
   },
   "tiktok": {

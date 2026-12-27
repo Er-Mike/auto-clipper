@@ -356,13 +356,20 @@ class TestBufferPublisher(unittest.TestCase):
                 self.assertEqual(save_res["config"]["api_key_hint"], "••••4433")
                 self.assertNotIn(secret, json.dumps(save_res))
 
-                # Ensure config.json has NO api_key and preserved tiktok untouched
+                # Ensure config.json stays factory-untouched (no api_key, no mutation)
                 written_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertEqual(written_cfg, base_cfg)
                 self.assertNotIn("api_key", written_cfg["buffer"])
                 self.assertNotIn(secret, cfg_path.read_text(encoding="utf-8"))
-                self.assertEqual(written_cfg["tiktok"], base_cfg["tiktok"])
-                self.assertEqual(written_cfg["buffer"]["channel_id"], "ch_tt_9")
-                self.assertEqual(written_cfg["buffer"]["post_mode"], "addToQueue")
+
+                # Non-secret Buffer overrides live strictly in workspace/config.local.json without api_key
+                local_cfg_path = ws / "config.local.json"
+                self.assertTrue(local_cfg_path.is_file())
+                local_cfg = json.loads(local_cfg_path.read_text(encoding="utf-8"))
+                self.assertNotIn("api_key", local_cfg.get("buffer", {}))
+                self.assertNotIn(secret, local_cfg_path.read_text(encoding="utf-8"))
+                self.assertEqual(local_cfg["buffer"]["channel_id"], "ch_tt_9")
+                self.assertEqual(local_cfg["buffer"]["post_mode"], "addToQueue")
 
                 # Ensure workspace/buffer_auth.json has 0600 permissions
                 bpath = ws / "buffer_auth.json"

@@ -28,6 +28,7 @@ from pydantic import BaseModel, Field
 
 import buffer_pub
 import clip_finder
+import config_store
 import downloader
 import instagram_pub
 import llm_client
@@ -104,6 +105,18 @@ IG_HOSTING_OPTIONS = [
 VIDEO_EXTENSIONS = frozenset({".mp4", ".mkv", ".mov", ".webm", ".m4v", ".avi", ".flv", ".ts"})
 
 PROTECTED_WORKSPACE_FILES = scheduler.PROTECTED_FILENAMES
+UI_STATE_FILENAME = "ui_state.json"
+_UI_STATE_MAX_BYTES = 16_384
+_UI_STATE_VIEWS = frozenset({"pipeline", "review", "clips", "publish", "settings"})
+_UI_STATE_PUBLISH_TABS = frozenset({"queue", "buffer", "tiktok", "youtube", "instagram"})
+_UI_STATE_SETTINGS_TABS = frozenset({"profiles", "llm", "defaults", "storage"})
+_UI_STATE_STAGE_TABS = frozenset({"split", "safezone", "recent"})
+_UI_STATE_PLATFORMS = frozenset({"tiktok", "youtube", "instagram", "buffer"})
+_UI_STATE_THEMES = frozenset({"light", "dark"})
+_UI_STATE_COUNT_MODES = frozenset({"auto", "fixed"})
+_UI_STATE_SAFE_TOKEN_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
+_UI_STATE_SLUG_RE = re.compile(r"^[a-zA-Z0-9_-]{0,80}$")
+_UI_STATE_INTERVAL_RE = re.compile(r"^[0-9]{1,4}[mhd]?$")
 
 TOKEN_SPLIT_RE = re.compile(r"(\r\n|\n|\r)")
 BATCH_PROGRESS_RE = re.compile(r"\[batch\s+(\d+)/(\d+)\]")
@@ -129,39 +142,163 @@ _PREFIX_TO_STEP = {
 }
 
 _CONFIG_LOCK = threading.RLock()
+_UI_STATE_LOCK = threading.RLock()
 
 
 # ---------------------------------------------------------------------------
-# Config & Path Helpers (Surgical read-modify-write, secret-safe)
+# Config, UI State & Path Helpers (Local overlay only, never mutates config.json)
 # ---------------------------------------------------------------------------
 def _load_config() -> dict[str, Any]:
     with _CONFIG_LOCK:
         if not CONFIG_PATH.exists():
             return {}
-        return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        return config_store.load_effective_config(CONFIG_PATH)
 
 
-def _mutate_config(mutator) -> dict[str, Any]:
-    """Surgically mutate config.json while preserving unrelated keys (including tiktok) bit-for-bit."""
+def _save_config_patch(patch: dict[str, Any]) -> dict[str, Any]:
+    """Persist user overrides strictly to workspace/config.local.json (never writes config.json)."""
     with _CONFIG_LOCK:
-        raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        mutator(raw)
-        CONFIG_PATH.write_text(json.dumps(raw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        return raw
+        return config_store.save_local_config_patch(CONFIG_PATH, patch)
 
 
 def _workspace_dir(cfg: dict[str, Any] | None = None) -> Path:
     cfg = cfg if cfg is not None else _load_config()
-    rel = cfg.get("paths", {}).get("workspace", "workspace")
-    p = Path(rel)
-    return p if p.is_absolute() else (ROOT / p)
+    return config_store.resolve_root_workspace(cfg, CONFIG_PATH.resolve().parent)
 
 
 def _output_dir(cfg: dict[str, Any] | None = None) -> Path:
     cfg = cfg if cfg is not None else _load_config()
     rel = cfg.get("paths", {}).get("output", "output")
-    p = Path(rel)
-    return p if p.is_absolute() else (ROOT / p)
+    p = Path(rel).expanduser()
+    return p if p.is_absolute() else (CONFIG_PATH.resolve().parent / p)
+
+
+def _ui_state_path(cfg: dict[str, Any] | None = None) -> Path:
+    return _workspace_dir(cfg) / UI_STATE_FILENAME
+
+
+def _sanitize_platform_list(val: Any) -> list[str] | None:
+    if not isinstance(val, list):
+        return None
+    cleaned: list[str] = []
+    for item in val:
+        if isinstance(item, str):
+            norm = item.strip().lower()
+            if norm in _UI_STATE_PLATFORMS and norm not in cleaned:
+                cleaned.append(norm)
+    return cleaned
+
+
+def _sanitize_ui_state(raw: Any) -> dict[str, Any]:
+    """Keep strictly whitelisted recurring UI preference keys; ignore unknown or secret-like keys."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+
+    str_enum_specs: dict[str, frozenset[str] | set[str]] = {
+        "active_view": _UI_STATE_VIEWS,
+        "publish_tab": _UI_STATE_PUBLISH_TABS,
+        "settings_tab": _UI_STATE_SETTINGS_TABS,
+        "pipeline_stage_tab": _UI_STATE_STAGE_TABS,
+        "clips_preview_platform": _UI_STATE_PLATFORMS,
+        "theme": _UI_STATE_THEMES,
+        "layout": set(LAYOUT_OPTIONS),
+        "split_preset": set(SPLIT_PRESET_OPTIONS),
+        "mode": set(MODE_OPTIONS),
+        "count_mode": _UI_STATE_COUNT_MODES,
+        "lang": set(LANGUAGE_OPTIONS),
+    }
+    for key, allowed in str_enum_specs.items():
+        val = raw.get(key)
+        if isinstance(val, str):
+            trimmed = val.strip()
+            if trimmed in allowed:
+                out[key] = trimmed
+
+    bool_keys = (
+        "advanced_open",
+        "console_open",
+        "console_autoscroll",
+        "normalize_audio",
+        "cut_silences",
+        "pause_for_review",
+        "auto_post",
+        "hook_banner_enabled",
+        "watermark_enabled",
+    )
+    for key in bool_keys:
+        val = raw.get(key)
+        if isinstance(val, bool):
+            out[key] = val
+
+    max_clips = raw.get("max_clips")
+    if isinstance(max_clips, (int, float)) and not isinstance(max_clips, bool):
+        out["max_clips"] = max(1, min(50, int(round(max_clips))))
+
+    min_score = raw.get("min_score")
+    if isinstance(min_score, (int, float)) and not isinstance(min_score, bool):
+        clamped = max(1.0, min(9.5, float(min_score)))
+        out["min_score"] = round(clamped * 2.0) / 2.0
+
+    whisper_model = raw.get("whisper_model")
+    if isinstance(whisper_model, str):
+        wm = whisper_model.strip()
+        if _UI_STATE_SAFE_TOKEN_RE.fullmatch(wm):
+            out["whisper_model"] = wm
+
+    profile = raw.get("profile")
+    if isinstance(profile, str):
+        slug = profile.strip()
+        if _UI_STATE_SLUG_RE.fullmatch(slug):
+            out["profile"] = slug
+
+    for key in ("publish_every", "publish_interval"):
+        val = raw.get(key)
+        if isinstance(val, str):
+            tok = val.strip().lower()
+            if _UI_STATE_INTERVAL_RE.fullmatch(tok):
+                out[key] = tok
+
+    for key in ("platforms", "publish_platforms"):
+        if key in raw:
+            plist = _sanitize_platform_list(raw.get(key))
+            if plist is not None:
+                out[key] = plist
+
+    return out
+
+
+def _read_ui_state() -> dict[str, Any]:
+    with _UI_STATE_LOCK:
+        path = _ui_state_path()
+        if not path.exists():
+            return {}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            return {}
+        return _sanitize_ui_state(raw)
+
+
+def _write_ui_state(state: dict[str, Any]) -> dict[str, Any]:
+    sanitized = _sanitize_ui_state(state)
+    with _UI_STATE_LOCK:
+        path = _ui_state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        data = json.dumps(sanitized, indent=2, ensure_ascii=False) + "\n"
+        try:
+            tmp_path.write_text(data, encoding="utf-8")
+            os.replace(tmp_path, path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+    return sanitized
+
+
+def _delete_ui_state() -> None:
+    with _UI_STATE_LOCK:
+        _ui_state_path().unlink(missing_ok=True)
 
 
 _mask_secret_hint = oauth_secrets.mask_hint
@@ -206,6 +343,8 @@ def _protected_workspace_paths(workspace: Path) -> set[Path]:
         (workspace / llm_client.KEYS_FILENAME).resolve(),
         llm_client.keys_path(workspace).resolve(),
         profiles.profiles_path(workspace).resolve(),
+        (workspace / config_store.LOCAL_CONFIG_FILENAME).resolve(),
+        (workspace / UI_STATE_FILENAME).resolve(),
         (workspace / scheduler.TICK_LOCK_FILENAME).resolve(),
         (workspace / scheduler.SCHEDULER_LOG_FILENAME).resolve(),
     }
@@ -1859,7 +1998,7 @@ def api_publish_status() -> dict[str, Any]:
 
 @app.post("/api/publish/config/tiktok")
 def api_save_tiktok_config(req: TikTokConfigRequest) -> dict[str, Any]:
-    """Surgically update non-secret config.json -> tiktok fields and persist secrets in workspace/oauth_secrets.json (0600)."""
+    """Save non-secret TikTok overrides to workspace/config.local.json and secrets to workspace/oauth_secrets.json (0600)."""
     prior_cfg = _load_config()
     ws = _workspace_dir(prior_cfg)
     stored_tt = oauth_secrets.load_oauth_secrets(ws).get("tiktok", {})
@@ -1884,32 +2023,30 @@ def api_save_tiktok_config(req: TikTokConfigRequest) -> dict[str, Any]:
             tiktok_client_secret=tt_secret_update,
         )
 
-    def _apply(raw: dict[str, Any]) -> None:
-        tcfg = raw.setdefault("tiktok", {})
-        tcfg["client_key"] = ""
-        tcfg["client_secret"] = ""
-        tcfg["redirect_uri"] = req.redirect_uri.strip() or "http://127.0.0.1:8765/callback/"
-        tcfg["post_mode"] = req.post_mode if req.post_mode in tiktok.POST_MODES else "direct"
-        tcfg["privacy_level"] = req.privacy_level if req.privacy_level in tiktok.PRIVACY_LEVELS else "PUBLIC_TO_EVERYONE"
-        tcfg["auto_fallback_self_only"] = bool(req.auto_fallback_self_only)
-        tcfg["censor_profanity_in_caption"] = bool(req.censor_profanity_in_caption)
-        tcfg["auto_post_after_render"] = bool(req.auto_post_after_render)
-        if req.publish_interval_minutes is not None:
-            tcfg["publish_interval_minutes"] = max(0, int(req.publish_interval_minutes))
-        if isinstance(req.default_hashtags, list):
-            tags = [t.strip().lstrip("#") for t in req.default_hashtags if t.strip().lstrip("#")]
-        else:
-            tags = [t.strip().lstrip("#") for t in re.split(r"[\s,;]+", req.default_hashtags) if t.strip().lstrip("#")]
-        if tags:
-            tcfg["default_hashtags"] = tags
+    tpatch: dict[str, Any] = {
+        "redirect_uri": req.redirect_uri.strip() or "http://127.0.0.1:8765/callback/",
+        "post_mode": req.post_mode if req.post_mode in tiktok.POST_MODES else "direct",
+        "privacy_level": req.privacy_level if req.privacy_level in tiktok.PRIVACY_LEVELS else "PUBLIC_TO_EVERYONE",
+        "auto_fallback_self_only": bool(req.auto_fallback_self_only),
+        "censor_profanity_in_caption": bool(req.censor_profanity_in_caption),
+        "auto_post_after_render": bool(req.auto_post_after_render),
+    }
+    if req.publish_interval_minutes is not None:
+        tpatch["publish_interval_minutes"] = max(0, int(req.publish_interval_minutes))
+    if isinstance(req.default_hashtags, list):
+        tags = [t.strip().lstrip("#") for t in req.default_hashtags if t.strip().lstrip("#")]
+    else:
+        tags = [t.strip().lstrip("#") for t in re.split(r"[\s,;]+", req.default_hashtags) if t.strip().lstrip("#")]
+    if tags:
+        tpatch["default_hashtags"] = tags
 
-    cfg = _mutate_config(_apply)
+    cfg = _save_config_patch({"tiktok": tpatch})
     return {"ok": True, "config": _safe_config_snapshot(cfg, ws)["tiktok"]}
 
 
 @app.post("/api/publish/config/youtube")
 def api_save_youtube_config(req: YouTubeConfigRequest) -> dict[str, Any]:
-    """Surgically update non-secret config.json -> youtube fields and persist secrets in workspace/oauth_secrets.json (0600)."""
+    """Save non-secret YouTube overrides to workspace/config.local.json and secrets to workspace/oauth_secrets.json (0600)."""
     prior_cfg = _load_config()
     ws = _workspace_dir(prior_cfg)
     stored_yt = oauth_secrets.load_oauth_secrets(ws).get("youtube", {})
@@ -1937,41 +2074,36 @@ def api_save_youtube_config(req: YouTubeConfigRequest) -> dict[str, Any]:
                 youtube_client_secret=yt_secret_update,
             )
 
-    def _apply(raw: dict[str, Any]) -> None:
-        ycfg = raw.get("youtube") if isinstance(raw.get("youtube"), dict) else {}
-        ycfg["client_id"] = ""
-        ycfg["client_secret"] = ""
-        ycfg["redirect_uri"] = req.redirect_uri.strip() or youtube_pub.DEFAULT_REDIRECT_URI
-        ycfg["privacy_status"] = req.privacy_status if req.privacy_status in youtube_pub.PRIVACY_STATUSES else "public"
-        ycfg["category_id"] = req.category_id.strip() or "24"
-        ycfg["made_for_kids"] = bool(req.made_for_kids)
-        ycfg["append_shorts_tag"] = bool(req.append_shorts_tag)
-        ycfg["use_native_schedule"] = bool(req.use_native_schedule)
-        ycfg["publish_interval_minutes"] = max(0, int(req.publish_interval_minutes))
-        raw["youtube"] = ycfg
+    ypatch: dict[str, Any] = {
+        "redirect_uri": req.redirect_uri.strip() or youtube_pub.DEFAULT_REDIRECT_URI,
+        "privacy_status": req.privacy_status if req.privacy_status in youtube_pub.PRIVACY_STATUSES else "public",
+        "category_id": req.category_id.strip() or "24",
+        "made_for_kids": bool(req.made_for_kids),
+        "append_shorts_tag": bool(req.append_shorts_tag),
+        "use_native_schedule": bool(req.use_native_schedule),
+        "publish_interval_minutes": max(0, int(req.publish_interval_minutes)),
+    }
 
-    cfg = _mutate_config(_apply)
+    cfg = _save_config_patch({"youtube": ypatch})
     return {"ok": True, "config": _safe_config_snapshot(cfg, ws)["youtube"]}
 
 
 @app.post("/api/publish/config/instagram")
 def api_save_instagram_config(req: InstagramConfigRequest) -> dict[str, Any]:
     canon_mode = instagram_pub.normalize_hosting_mode(req.hosting_mode)
+    ipatch: dict[str, Any] = {
+        "api_version": req.api_version.strip() or instagram_pub.DEFAULT_API_VERSION,
+        "share_to_feed": bool(req.share_to_feed),
+        "hosting_mode": canon_mode,
+        "s3_endpoint": req.s3_endpoint.strip(),
+        "s3_region": req.s3_region.strip() or "auto",
+        "s3_bucket": req.s3_bucket.strip(),
+        "public_base_url": req.public_base_url.strip(),
+        "cleanup_after_publish": bool(req.cleanup_after_publish),
+        "publish_interval_minutes": max(0, int(req.publish_interval_minutes)),
+    }
 
-    def _apply(raw: dict[str, Any]) -> None:
-        icfg = raw.get("instagram") if isinstance(raw.get("instagram"), dict) else {}
-        icfg["api_version"] = req.api_version.strip() or instagram_pub.DEFAULT_API_VERSION
-        icfg["share_to_feed"] = bool(req.share_to_feed)
-        icfg["hosting_mode"] = canon_mode
-        icfg["s3_endpoint"] = req.s3_endpoint.strip()
-        icfg["s3_region"] = req.s3_region.strip() or "auto"
-        icfg["s3_bucket"] = req.s3_bucket.strip()
-        icfg["public_base_url"] = req.public_base_url.strip()
-        icfg["cleanup_after_publish"] = bool(req.cleanup_after_publish)
-        icfg["publish_interval_minutes"] = max(0, int(req.publish_interval_minutes))
-        raw["instagram"] = icfg
-
-    cfg = _mutate_config(_apply)
+    cfg = _save_config_patch({"instagram": ipatch})
     ws = _workspace_dir(cfg)
     kwargs: dict[str, Any] = {
         "ig_user_id": req.ig_user_id.strip(),
@@ -1991,7 +2123,7 @@ def api_save_instagram_config(req: InstagramConfigRequest) -> dict[str, Any]:
 
 @app.post("/api/publish/config/buffer")
 def api_save_buffer_config(req: BufferConfigRequest) -> dict[str, Any]:
-    """Save Buffer API key strictly to workspace/buffer_auth.json (0600) and non-secret settings surgically to config.json."""
+    """Save Buffer API key strictly to workspace/buffer_auth.json (0600) and non-secret settings to workspace/config.local.json."""
     prior_cfg = _load_config()
     ws = _workspace_dir(prior_cfg)
 
@@ -2002,40 +2134,22 @@ def api_save_buffer_config(req: BufferConfigRequest) -> dict[str, Any]:
         if cleaned_key and not cleaned_key.startswith("••••"):
             buffer_pub.save_api_key(ws, cleaned_key)
 
-    def _apply(raw: dict[str, Any]) -> None:
-        bcfg = raw.get("buffer") if isinstance(raw.get("buffer"), dict) else {}
-        bcfg.setdefault("_note", "Automated public publishing via Buffer API (bypasses TikTok Sandbox SELF_ONLY limit).")
-        bcfg.setdefault("api_url", buffer_pub.DEFAULT_API_URL)
-        bcfg.setdefault("upload_url", buffer_pub.DEFAULT_UPLOAD_URL)
-        bcfg.setdefault("scheduling_type", "automatic")
-        bcfg.setdefault("include_hashtags", True)
-        bcfg.setdefault("thumbnail_offset_ms", 1000)
-        bcfg.setdefault("timeout_seconds", buffer_pub.DEFAULT_TIMEOUT_SECONDS)
-        if req.enabled is not None:
-            bcfg["enabled"] = bool(req.enabled)
-        else:
-            bcfg.setdefault("enabled", False)
-        if req.organization_id is not None:
-            bcfg["organization_id"] = req.organization_id.strip()
-        else:
-            bcfg.setdefault("organization_id", "")
-        if req.channel_id is not None:
-            bcfg["channel_id"] = req.channel_id.strip()
-        else:
-            bcfg.setdefault("channel_id", "")
-        if req.post_mode is not None:
-            mode = req.post_mode.strip()
-            bcfg["post_mode"] = mode if mode in buffer_pub.POST_MODES else "shareNow"
-        else:
-            bcfg.setdefault("post_mode", "shareNow")
-        if req.include_hashtags is not None:
-            bcfg["include_hashtags"] = bool(req.include_hashtags)
-        if req.thumbnail_offset_ms is not None:
-            bcfg["thumbnail_offset_ms"] = max(0, int(req.thumbnail_offset_ms))
-        bcfg.pop("api_key", None)  # never store Buffer API key in config.json
-        raw["buffer"] = bcfg
+    bpatch: dict[str, Any] = {}
+    if req.enabled is not None:
+        bpatch["enabled"] = bool(req.enabled)
+    if req.organization_id is not None:
+        bpatch["organization_id"] = req.organization_id.strip()
+    if req.channel_id is not None:
+        bpatch["channel_id"] = req.channel_id.strip()
+    if req.post_mode is not None:
+        mode = req.post_mode.strip()
+        bpatch["post_mode"] = mode if mode in buffer_pub.POST_MODES else "shareNow"
+    if req.include_hashtags is not None:
+        bpatch["include_hashtags"] = bool(req.include_hashtags)
+    if req.thumbnail_offset_ms is not None:
+        bpatch["thumbnail_offset_ms"] = max(0, int(req.thumbnail_offset_ms))
 
-    cfg = _mutate_config(_apply)
+    cfg = _save_config_patch({"buffer": bpatch} if bpatch else {})
     return {"ok": True, "config": _safe_config_snapshot(cfg, ws)["buffer"]}
 
 
@@ -2199,16 +2313,12 @@ def api_publish_systemd(enable: bool = Query(...)) -> dict[str, Any]:
 
 @app.post("/api/publish/maintenance")
 def api_publish_maintenance(req: MaintenanceRequest) -> dict[str, Any]:
-    def _apply(raw: dict[str, Any]) -> None:
-        m = raw.setdefault("maintenance", {})
-        m["auto_clean_batch_cache"] = bool(req.auto_clean_batch_cache)
-
-    _mutate_config(_apply)
+    _save_config_patch({"maintenance": {"auto_clean_batch_cache": bool(req.auto_clean_batch_cache)}})
     return {"ok": True, "auto_clean_batch_cache": bool(req.auto_clean_batch_cache)}
 
 
 # ---------------------------------------------------------------------------
-# Settings View: Creator Profiles, AI/LLM, Pipeline Config, Workspace Cache
+# Settings View: Creator Profiles, AI/LLM, Pipeline Config, UI State, Cache
 # ---------------------------------------------------------------------------
 @app.post("/api/config/whisper")
 def api_config_whisper(req: WhisperConfigRequest) -> dict[str, Any]:
@@ -2216,10 +2326,7 @@ def api_config_whisper(req: WhisperConfigRequest) -> dict[str, Any]:
     if not model:
         raise HTTPException(status_code=400, detail="Whisper model cannot be empty.")
 
-    def _apply(raw: dict[str, Any]) -> None:
-        raw.setdefault("whisper", {})["model"] = model
-
-    _mutate_config(_apply)
+    _save_config_patch({"whisper": {"model": model}})
     return {"ok": True, "model": model}
 
 
@@ -2231,10 +2338,49 @@ def api_get_config() -> dict[str, Any]:
     return {"config": _safe_config_snapshot(cfg, ws)}
 
 
+@app.delete("/api/config/local")
+def api_reset_local_config() -> dict[str, Any]:
+    """Reset workspace/config.local.json overrides back to factory config.json defaults."""
+    with _CONFIG_LOCK:
+        cfg = config_store.reset_local_config(CONFIG_PATH)
+    ws = _workspace_dir(cfg)
+    llm_label, llm_ok = llm_client.summarize_provider_status(cfg, ws, check_ollama=False)
+    return {
+        "ok": True,
+        "config": _safe_config_snapshot(cfg, ws),
+        "llm_status": {"label": llm_label, "ready": llm_ok},
+    }
+
+
+@app.get("/api/ui-state")
+def api_get_ui_state() -> dict[str, Any]:
+    """Return persisted UI preferences from workspace/ui_state.json (or {} if missing/malformed)."""
+    return _read_ui_state()
+
+
+@app.put("/api/ui-state")
+def api_put_ui_state(payload: Any = Body(...)) -> dict[str, Any]:
+    """Atomically save whitelisted recurring UI preferences to workspace/ui_state.json."""
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="UI state payload must be a JSON object.")
+    raw_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    if len(raw_bytes) > _UI_STATE_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="UI state payload exceeds size limit.")
+    saved = _write_ui_state(payload)
+    return {"ok": True, "state": saved}
+
+
+@app.delete("/api/ui-state")
+def api_delete_ui_state() -> dict[str, Any]:
+    """Remove workspace/ui_state.json if present."""
+    _delete_ui_state()
+    return {"ok": True}
+
+
 @app.post("/api/config")
 @app.post("/api/config/pipeline")
 def api_config_pipeline(req: PipelineConfigRequest) -> dict[str, Any]:
-    """Surgically update non-secret pipeline sections (never touches tiktok/youtube/instagram)."""
+    """Save non-secret pipeline overrides to workspace/config.local.json (never touches config.json)."""
     allowed_sections = {
         "download": ("cookies_from_browser", "cookies_file", "force_keyframes_at_cuts"),
         "whisper": ("model", "language", "beam_size", "vad_min_silence_ms"),
@@ -2244,48 +2390,52 @@ def api_config_pipeline(req: PipelineConfigRequest) -> dict[str, Any]:
         "encode": ("prefer_nvenc", "nvenc_preset", "nvenc_cq", "x264_preset", "x264_crf", "audio_bitrate"),
     }
 
-    def _apply(raw: dict[str, Any]) -> None:
-        for sec, keys in allowed_sections.items():
-            incoming = getattr(req, sec, None)
-            if isinstance(incoming, dict):
-                target = raw.setdefault(sec, {})
-                for k in keys:
-                    if k in incoming:
-                        val = incoming[k]
-                        if sec == "download" and k == "cookies_from_browser":
-                            val = str(val or "").strip().lower()
-                            if val not in downloader.BROWSER_COOKIE_OPTIONS:
-                                val = ""
-                        elif sec == "download" and k == "cookies_file":
-                            val = str(val or "").strip()
-                        elif sec == "download" and k == "force_keyframes_at_cuts":
-                            val = bool(val)
-                        target[k] = val
+    patch: dict[str, Any] = {}
+    for sec, keys in allowed_sections.items():
+        incoming = getattr(req, sec, None)
+        if isinstance(incoming, dict):
+            sec_patch: dict[str, Any] = {}
+            for k in keys:
+                if k in incoming:
+                    val = incoming[k]
+                    if sec == "download" and k == "cookies_from_browser":
+                        val = str(val or "").strip().lower()
+                        if val not in downloader.BROWSER_COOKIE_OPTIONS:
+                            val = ""
+                    elif sec == "download" and k == "cookies_file":
+                        val = str(val or "").strip()
+                    elif sec == "download" and k == "force_keyframes_at_cuts":
+                        val = bool(val)
+                    sec_patch[k] = val
+            if sec_patch:
+                patch[sec] = sec_patch
 
-    cfg = _mutate_config(_apply)
+    cfg = _save_config_patch(patch)
     ws = _workspace_dir(cfg)
     return {"ok": True, "config": _safe_config_snapshot(cfg, ws)}
 
 
 @app.post("/api/config/llm")
 def api_config_llm(req: LLMConfigRequest) -> dict[str, Any]:
-    def _apply(raw: dict[str, Any]) -> None:
-        lcfg = raw.setdefault("llm", {})
-        lcfg["provider"] = req.provider if req.provider in llm_client.PROVIDER_CHOICES else "auto"
-        lcfg["gemini_model"] = req.gemini_model.strip() or "gemini-2.5-flash"
-        lcfg["groq_model"] = req.groq_model.strip() or "llama-3.3-70b-versatile"
-        lcfg["openai_base_url"] = req.openai_base_url.strip() or llm_client.DEFAULT_OPENAI_BASE
-        lcfg["openai_model"] = req.openai_model.strip() or "gpt-4o-mini"
-        lcfg["temperature"] = min(1.5, max(0.0, float(req.temperature)))
-        lcfg["timeout_seconds"] = max(10, int(req.timeout_seconds))
-        lcfg["chunk_minutes"] = max(3, int(req.chunk_minutes))
-        lcfg["use_for_social_copy"] = bool(req.use_for_social_copy)
+    patch: dict[str, Any] = {
+        "llm": {
+            "provider": req.provider if req.provider in llm_client.PROVIDER_CHOICES else "auto",
+            "gemini_model": req.gemini_model.strip() or "gemini-2.5-flash",
+            "groq_model": req.groq_model.strip() or "llama-3.3-70b-versatile",
+            "openai_base_url": req.openai_base_url.strip() or llm_client.DEFAULT_OPENAI_BASE,
+            "openai_model": req.openai_model.strip() or "gpt-4o-mini",
+            "temperature": min(1.5, max(0.0, float(req.temperature))),
+            "timeout_seconds": max(10, int(req.timeout_seconds)),
+            "chunk_minutes": max(3, int(req.chunk_minutes)),
+            "use_for_social_copy": bool(req.use_for_social_copy),
+        },
+        "ollama": {
+            "url": req.ollama_url.strip() or llm_client.DEFAULT_OLLAMA_URL,
+            "model": req.ollama_model.strip() or "qwen2.5:7b",
+        },
+    }
 
-        ocfg = raw.setdefault("ollama", {})
-        ocfg["url"] = req.ollama_url.strip() or llm_client.DEFAULT_OLLAMA_URL
-        ocfg["model"] = req.ollama_model.strip() or "qwen2.5:7b"
-
-    cfg = _mutate_config(_apply)
+    cfg = _save_config_patch(patch)
     ws = _workspace_dir(cfg)
     for prov in llm_client.CLOUD_PROVIDERS:
         typed = (req.keys.get(prov) or "").strip()

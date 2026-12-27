@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlparse
 
 import buffer_pub
 import clip_finder
+import config_store
 import downloader
 import instagram_pub
 import llm_client
@@ -352,7 +353,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     cfg_path = Path(args.config).expanduser()
     if not cfg_path.is_absolute():
         cfg_path = ROOT / cfg_path
-    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg = config_store.load_effective_config(cfg_path)
     ws_raw = Path(args.workspace_dir).expanduser() if args.workspace_dir else Path(cfg["paths"]["workspace"]).expanduser()
     out_raw = Path(cfg["paths"]["output"]).expanduser()
     workspace = ws_raw if ws_raw.is_absolute() else (ROOT / ws_raw)

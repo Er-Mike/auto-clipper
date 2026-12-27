@@ -5,6 +5,7 @@ import {
   setSelectOptions,
   getSelectValue,
   setSelectValue,
+  hasSelectOption,
   getSwitch,
   setSwitch,
   getStepper,
@@ -13,6 +14,7 @@ import {
   setSlider,
   bindActionMenu,
 } from "./components.js?v=20261227";
+import { updateUiState } from "./ui_state.js?v=20261227";
 
 let selectedLayout = "smart_split";
 let activeStageTab = "split"; // split | safezone | recent
@@ -80,7 +82,28 @@ export function setLayoutPill(layout) {
   });
 }
 
-export function hydratePipeline(boot) {
+export function collectPipelineUiState() {
+  return {
+    layout: selectedLayout || "smart_split",
+    split_preset: getSelectValue("pipe-split-preset") || "cam_bottom_left",
+    mode: getSelectValue("pipe-mode") || "auto",
+    count_mode: getSelectValue("pipe-count-mode") || "auto",
+    max_clips: Math.max(1, Math.round(getStepper("pipe-max-clips") || 8)),
+    min_score: Number(getSlider("pipe-min-score") || 6.0),
+    lang: getSelectValue("pipe-lang") || "en",
+    whisper_model: getSelectValue("pipe-whisper-model") || "small.en",
+    normalize_audio: getSwitch("pipe-normalize"),
+    cut_silences: getSwitch("pipe-cut-silences"),
+    pause_for_review: getSwitch("pipe-pause-review"),
+    auto_post: getSwitch("pipe-auto-post"),
+    publish_every: getSelectValue("pipe-publish-every") || "3h",
+    platforms: getSelectedPlatformsFromPipeline(),
+    advanced_open: !$("pipe-adv-body").hidden,
+    pipeline_stage_tab: activeStageTab || "split",
+  };
+}
+
+export function hydratePipeline(boot, { skipStageLoad = false } = {}) {
   const { options, config, profiles, platforms, workspace } = boot;
 
   setSelectOptions("pipe-mode", options.modes, "auto");
@@ -115,7 +138,107 @@ export function hydratePipeline(boot) {
     const active = (profiles.items || []).find((p) => p.slug === profiles.active_slug);
     if (active) applyProfileDefaultsToForm(active);
   }
-  loadStageContent();
+  if (!skipStageLoad) loadStageContent();
+}
+
+function setAdvancedAccordionOpen(open) {
+  const isOpen = Boolean(open);
+  $("pipe-adv-body").hidden = !isOpen;
+  $("pipe-adv-toggle").setAttribute("aria-expanded", String(isOpen));
+}
+
+function setStageTabVisual(tab) {
+  const clean = ["split", "safezone", "recent"].includes(tab) ? tab : "split";
+  activeStageTab = clean;
+  showingSourceGrid = false;
+  document.querySelectorAll("#pipe-stage-tabs .pill-opt").forEach((b) => {
+    b.classList.toggle("is-active", b.dataset.stageTab === clean);
+  });
+}
+
+export function hydratePipelineUiState(uiState = {}) {
+  if (!uiState || typeof uiState !== "object") return;
+
+  if (typeof uiState.layout === "string") {
+    const pill = document.querySelector(`#pipe-layout-pills .pill-opt[data-layout="${uiState.layout}"]`);
+    if (pill) setLayoutPill(uiState.layout);
+  }
+  if (typeof uiState.mode === "string" && hasSelectOption("pipe-mode", uiState.mode)) {
+    setSelectValue("pipe-mode", uiState.mode, true);
+  }
+  if (typeof uiState.lang === "string" && hasSelectOption("pipe-lang", uiState.lang)) {
+    setSelectValue("pipe-lang", uiState.lang, true);
+  }
+  if (typeof uiState.whisper_model === "string" && hasSelectOption("pipe-whisper-model", uiState.whisper_model)) {
+    setSelectValue("pipe-whisper-model", uiState.whisper_model, true);
+  }
+  if (typeof uiState.split_preset === "string" && hasSelectOption("pipe-split-preset", uiState.split_preset)) {
+    setSelectValue("pipe-split-preset", uiState.split_preset, true);
+  }
+  if (typeof uiState.count_mode === "string" && hasSelectOption("pipe-count-mode", uiState.count_mode)) {
+    setSelectValue("pipe-count-mode", uiState.count_mode, true);
+  }
+  if (typeof uiState.max_clips === "number" && Number.isFinite(uiState.max_clips)) {
+    setStepper("pipe-max-clips", Math.max(1, Math.min(50, Math.round(uiState.max_clips))), true);
+  }
+  if (typeof uiState.min_score === "number" && Number.isFinite(uiState.min_score)) {
+    const score = Math.max(1.0, Math.min(9.5, uiState.min_score));
+    setSlider("pipe-min-score", score, true);
+    $("pipe-min-score-badge").textContent = Number(getSlider("pipe-min-score")).toFixed(1);
+  }
+  if (typeof uiState.normalize_audio === "boolean") {
+    setSwitch("pipe-normalize", uiState.normalize_audio, true);
+  }
+  if (typeof uiState.cut_silences === "boolean") {
+    setSwitch("pipe-cut-silences", uiState.cut_silences, true);
+  }
+  if (typeof uiState.pause_for_review === "boolean") {
+    setSwitch("pipe-pause-review", uiState.pause_for_review, true);
+  }
+  if (typeof uiState.auto_post === "boolean") {
+    setSwitch("pipe-auto-post", uiState.auto_post, true);
+  }
+  if (Array.isArray(uiState.platforms)) {
+    const set = new Set(uiState.platforms);
+    setSwitch("pipe-plat-tiktok", set.has("tiktok"), true);
+    setSwitch("pipe-plat-youtube", set.has("youtube"), true);
+    setSwitch("pipe-plat-instagram", set.has("instagram"), true);
+    setSwitch("pipe-plat-buffer", set.has("buffer"), true);
+  }
+  if (typeof uiState.publish_every === "string" && hasSelectOption("pipe-publish-every", uiState.publish_every)) {
+    setSelectValue("pipe-publish-every", uiState.publish_every, true);
+  }
+  if (typeof uiState.advanced_open === "boolean") {
+    setAdvancedAccordionOpen(uiState.advanced_open);
+  }
+  if (typeof uiState.pipeline_stage_tab === "string") {
+    setStageTabVisual(uiState.pipeline_stage_tab);
+  }
+
+  // Always keep transient per-run inputs clean on fresh startup
+  $("pipe-sources").value = "";
+  $("pipe-only").value = "";
+  $("pipe-time-range").value = "";
+  setSwitch("pipe-force", false, true);
+  updateQueueCounter();
+  syncCountModeUI();
+}
+
+export function resetPipelineUiControls(boot) {
+  hydratePipeline(boot, { skipStageLoad: true });
+  setAdvancedAccordionOpen(false);
+  setStageTabVisual("split");
+  setSwitch("pipe-pause-review", false, true);
+  setSwitch("pipe-plat-tiktok", true, true);
+  setSwitch("pipe-plat-youtube", false, true);
+  setSwitch("pipe-plat-instagram", false, true);
+  setSwitch("pipe-plat-buffer", Boolean(boot?.config?.buffer?.enabled ?? false), true);
+  $("pipe-sources").value = "";
+  $("pipe-only").value = "";
+  $("pipe-time-range").value = "";
+  setSwitch("pipe-force", false, true);
+  updateQueueCounter();
+  syncCountModeUI();
 }
 
 export function applyProfileDefaultsToForm(profile) {
@@ -419,28 +542,51 @@ export function initPipelineView(ctx) {
 
   // Layout pills
   document.querySelectorAll("#pipe-layout-pills .pill-opt").forEach((btn) => {
-    btn.addEventListener("click", () => setLayoutPill(btn.dataset.layout));
+    btn.addEventListener("click", () => {
+      setLayoutPill(btn.dataset.layout);
+      updateUiState({ layout: btn.dataset.layout });
+    });
   });
+
+  // Core recurring Pipeline controls -> debounced UI state persistence
+  $("pipe-mode").addEventListener("change", (e) => updateUiState({ mode: e.detail.value }));
+  $("pipe-lang").addEventListener("change", (e) => updateUiState({ lang: e.detail.value }));
+  $("pipe-max-clips").addEventListener("change", (e) =>
+    updateUiState({ max_clips: Math.max(1, Math.round(Number(e.detail.value) || 8)) })
+  );
+  $("pipe-split-preset").addEventListener("change", (e) => updateUiState({ split_preset: e.detail.value }));
+  $("pipe-publish-every").addEventListener("change", (e) => updateUiState({ publish_every: e.detail.value }));
+  $("pipe-normalize").addEventListener("change", (e) => updateUiState({ normalize_audio: Boolean(e.detail.value) }));
+  $("pipe-cut-silences").addEventListener("change", (e) => updateUiState({ cut_silences: Boolean(e.detail.value) }));
+  $("pipe-pause-review").addEventListener("change", (e) => updateUiState({ pause_for_review: Boolean(e.detail.value) }));
+  $("pipe-auto-post").addEventListener("change", (e) => updateUiState({ auto_post: Boolean(e.detail.value) }));
+  for (const id of ["pipe-plat-tiktok", "pipe-plat-youtube", "pipe-plat-instagram", "pipe-plat-buffer"]) {
+    $(id).addEventListener("change", () => updateUiState({ platforms: getSelectedPlatformsFromPipeline() }));
+  }
 
   // Min score slider live readout
   $("pipe-min-score").addEventListener("input", (e) => {
-    $("pipe-min-score-badge").textContent = Number(e.detail.value).toFixed(1);
+    const val = Number(e.detail.value);
+    $("pipe-min-score-badge").textContent = val.toFixed(1);
+    updateUiState({ min_score: val });
   });
-  $("pipe-count-mode").addEventListener("change", syncCountModeUI);
+  $("pipe-count-mode").addEventListener("change", (e) => {
+    syncCountModeUI();
+    updateUiState({ count_mode: e.detail.value });
+  });
 
   // Collapsible Advanced & Audio accordion (closed by default)
   $("pipe-adv-toggle").addEventListener("click", () => {
-    const btn = $("pipe-adv-toggle");
-    const body = $("pipe-adv-body");
-    const open = body.hidden;
-    body.hidden = !open;
-    btn.setAttribute("aria-expanded", String(open));
+    const open = $("pipe-adv-body").hidden;
+    setAdvancedAccordionOpen(open);
+    updateUiState({ advanced_open: open });
   });
 
-  // Surgical Whisper model persistence
+  // Surgical Whisper model persistence (workspace/config.local.json + ui_state.json)
   $("pipe-whisper-model").addEventListener("change", async (e) => {
     try {
       const model = e.detail.value;
+      updateUiState({ whisper_model: model });
       await api("/api/config/whisper", { method: "POST", body: { model } });
       toast(`Whisper model updated to ${model}`, "ok");
     } catch (err) {
@@ -479,11 +625,8 @@ export function initPipelineView(ctx) {
   // 9:16 Stage Tabs
   document.querySelectorAll("#pipe-stage-tabs .pill-opt").forEach((btn) => {
     btn.addEventListener("click", () => {
-      activeStageTab = btn.dataset.stageTab;
-      showingSourceGrid = false;
-      document.querySelectorAll("#pipe-stage-tabs .pill-opt").forEach((b) => {
-        b.classList.toggle("is-active", b.dataset.stageTab === activeStageTab);
-      });
+      setStageTabVisual(btn.dataset.stageTab);
+      updateUiState({ pipeline_stage_tab: activeStageTab });
       loadStageContent(ctx);
     });
   });

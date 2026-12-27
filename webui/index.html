@@ -1257,7 +1257,7 @@
               <div class="card-head" style="margin-bottom: 0;">
                 <div>
                   <h2 class="card-title">Pipeline, Audio &amp; Encoding Defaults</h2>
-                  <p class="helper-text">Updates config.json surgically while keeping credentials, fonts, and layouts untouched.</p>
+                  <p class="helper-text">Saves overrides locally to <span class="mono">workspace/config.local.json</span> while keeping factory <span class="mono">config.json</span>, credentials, fonts, and layouts untouched.</p>
                 </div>
                 <button type="button" class="btn btn-primary btn-sm" id="cfg-pipeline-save-btn">Save Defaults</button>
               </div>
@@ -1324,6 +1324,22 @@
                 <div class="card-actions" style="flex-wrap: wrap;" id="ws-protected-list"></div>
               </div>
             </div>
+
+            <div class="studio-card stack-col">
+              <div class="card-head" style="margin-bottom: 0;">
+                <div>
+                  <h2 class="card-title">Local Preferences &amp; Saved Settings</h2>
+                  <p class="helper-text">
+                    Reset remembered UI choices (<span class="mono">workspace/ui_state.json</span>) or revert locally saved settings (<span class="mono">workspace/config.local.json</span>) back to factory <span class="mono">config.json</span> defaults. API keys, connected accounts, queues, and Creator Profiles are kept intact.
+                  </p>
+                </div>
+              </div>
+
+              <div class="card-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="set-reset-ui-btn">Reset UI Defaults</button>
+                <button type="button" class="btn btn-danger-soft btn-sm" id="set-reset-config-btn" title="Delete workspace/config.local.json and reload factory config.json defaults. API keys, connected accounts, queues, and Creator Profiles are kept intact.">Reset Saved Settings</button>
+              </div>
+            </div>
           </div>
         </section>
       </main>
@@ -1360,6 +1376,36 @@
 
   <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
 
+  <script>
+    // Apply last active tab immediately before first paint to prevent initial view flash
+    try {
+      const meta = {
+        pipeline: ["Pipeline", "Transform 16:9 streams and VODs into 9:16 vertical clips"],
+        review: ["Clip Review Studio", "Refine timestamps, inspect frames, and edit word-level subtitle transcripts"],
+        clips: ["Rendered Clips", "Preview 9:16 outputs, polish social copy, and enqueue posts"],
+        publish: ["Publish & Scheduler", "Manage Buffer, TikTok, YouTube Shorts, Instagram Reels, and background queue"],
+        settings: ["Studio Settings", "Creator profiles, AI providers, audio mastering, and workspace storage"],
+      };
+      const hashView = window.location.hash.replace(/^#/, "").trim();
+      const savedView = localStorage.getItem("autoclipper_active_view") || "";
+      const initialView = meta[hashView] ? hashView : (meta[savedView] ? savedView : "pipeline");
+      if (initialView !== "pipeline") {
+        document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
+          const active = btn.dataset.view === initialView;
+          btn.classList.toggle("is-active", active);
+          if (active) btn.setAttribute("aria-current", "page");
+          else btn.removeAttribute("aria-current");
+        });
+        document.querySelectorAll(".view").forEach((sec) => {
+          sec.classList.toggle("is-active", sec.id === "view-" + initialView);
+        });
+        const titleEl = document.getElementById("topbar-title");
+        const subEl = document.getElementById("topbar-sub");
+        if (titleEl) titleEl.textContent = meta[initialView][0];
+        if (subEl) subEl.textContent = meta[initialView][1];
+      }
+    } catch (_) {}
+  </script>
   <script type="module" src="/static/js/main.js?v=20261227"></script>
 </body>
 </html>

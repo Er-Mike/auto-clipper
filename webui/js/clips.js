@@ -2,12 +2,35 @@
 
 import { $, api, toast, formatBytes, escapeHtml } from "./api.js?v=20261227";
 import { getPipelineFormPayload, getSelectedPlatformsFromPipeline } from "./pipeline.js?v=20261227";
+import { updateUiState } from "./ui_state.js?v=20261227";
 
 let clips = [];
 let selectedStem = null;
 let mediaKind = "video"; // video | cover
 let activePlat = "tiktok";
 let videoEl = null;
+const VALID_CLIP_PLATS = new Set(["tiktok", "youtube", "instagram", "buffer"]);
+
+function setClipsPreviewPlatformVisual(plat) {
+  const clean = VALID_CLIP_PLATS.has(plat) ? plat : "tiktok";
+  activePlat = clean;
+  document.querySelectorAll("#clips-plat-tabs .pill-opt").forEach((b) => {
+    b.classList.toggle("is-active", b.dataset.platPreview === clean);
+  });
+}
+
+export function hydrateClipsUiState(uiState = {}) {
+  if (typeof uiState?.clips_preview_platform === "string" && VALID_CLIP_PLATS.has(uiState.clips_preview_platform)) {
+    setClipsPreviewPlatformVisual(uiState.clips_preview_platform);
+  }
+}
+
+export function resetClipsUiControls() {
+  setClipsPreviewPlatformVisual("tiktok");
+  updateCharCounter();
+  const clip = getSelected();
+  if (clip) renderFormattedPreview(clip);
+}
 
 export async function refreshClipsView(opts = {}, ctx) {
   try {
@@ -182,10 +205,8 @@ export function initClipsView(ctx) {
 
   document.querySelectorAll("#clips-plat-tabs .pill-opt").forEach((btn) => {
     btn.addEventListener("click", () => {
-      activePlat = btn.dataset.platPreview;
-      document.querySelectorAll("#clips-plat-tabs .pill-opt").forEach((b) => {
-        b.classList.toggle("is-active", b.dataset.platPreview === activePlat);
-      });
+      setClipsPreviewPlatformVisual(btn.dataset.platPreview);
+      updateUiState({ clips_preview_platform: activePlat });
       updateCharCounter();
       const clip = getSelected();
       if (clip) renderFormattedPreview(clip);

@@ -21,9 +21,11 @@ import {
   getColor,
   setColor,
 } from "./components.js?v=20261227";
-import { applyProfileDefaultsToForm } from "./pipeline.js?v=20261227";
+import { applyProfileDefaultsToForm, collectPipelineUiState } from "./pipeline.js?v=20261227";
+import { updateUiState } from "./ui_state.js?v=20261227";
 
 let profilesState = { active_slug: "", items: [], default_template: {} };
+const VALID_SETTINGS_TABS = new Set(["profiles", "llm", "defaults", "storage"]);
 let selectedSlug = null;
 let previewTimer = null;
 let previewBlobUrl = null;
@@ -65,7 +67,8 @@ export function hydrateSettings(boot) {
   fillPipelineDefaults(config);
 }
 
-export function switchSettingsSubtab(tab) {
+export function switchSettingsSubtab(tab, { silent = false } = {}) {
+  if (!VALID_SETTINGS_TABS.has(tab)) return;
   document.querySelectorAll("#set-subtabs .pill-opt").forEach((b) => {
     b.classList.toggle("is-active", b.dataset.setTab === tab);
   });
@@ -74,8 +77,17 @@ export function switchSettingsSubtab(tab) {
   $("set-pane-defaults").hidden = tab !== "defaults";
   $("set-pane-storage").hidden = tab !== "storage";
 
+  if (!silent) {
+    updateUiState({ settings_tab: tab });
+  }
   if (tab === "profiles") requestProfilePreview();
   if (tab === "storage") refreshStorageCache();
+}
+
+export function hydrateSettingsUiState(uiState = {}) {
+  if (typeof uiState?.settings_tab === "string" && VALID_SETTINGS_TABS.has(uiState.settings_tab)) {
+    switchSettingsSubtab(uiState.settings_tab, { silent: true });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -364,6 +376,7 @@ export function initSettingsView(ctx) {
       ctx.syncProfilesState(profilesState);
       const active = profilesState.items.find((p) => p.slug === selectedSlug);
       if (active) applyProfileDefaultsToForm(active);
+      updateUiState({ profile: selectedSlug, ...collectPipelineUiState() });
       renderProfilesList();
       toast("Active creator profile updated", "ok");
     } catch (err) {
@@ -516,5 +529,13 @@ export function initSettingsView(ctx) {
     } catch (err) {
       toast(err.message, "err");
     }
+  });
+
+  // Reset UI Defaults & Reset Saved Settings (keeping keys, accounts, queues & profiles intact)
+  $("set-reset-ui-btn")?.addEventListener("click", () => {
+    ctx.resetUiDefaults();
+  });
+  bindInlineConfirm($("set-reset-config-btn"), "Confirm Reset? (Keys Kept)", async () => {
+    await ctx.resetSavedSettings();
   });
 }
