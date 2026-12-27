@@ -1,7 +1,7 @@
 // View 3: Clips — Output Gallery, 9:16 HTML5 Video Player, External Player Fallback & Live Copy Editor.
 
-import { $, api, toast, formatBytes, escapeHtml } from "./api.js";
-import { getPipelineFormPayload, getSelectedPlatformsFromPipeline } from "./pipeline.js";
+import { $, api, toast, formatBytes, escapeHtml } from "./api.js?v=20261227";
+import { getPipelineFormPayload, getSelectedPlatformsFromPipeline } from "./pipeline.js?v=20261227";
 
 let clips = [];
 let selectedStem = null;

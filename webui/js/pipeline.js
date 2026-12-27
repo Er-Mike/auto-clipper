@@ -1,6 +1,6 @@
 // View 1: Pipeline — Media Sources, Core Settings, Collapsible Advanced, Auto-Publish & 9:16 Preview Stage.
 
-import { $, api, toast, formatBytes, intervalTokenFromMinutes, escapeHtml } from "./api.js";
+import { $, api, toast, formatBytes, intervalTokenFromMinutes, escapeHtml } from "./api.js?v=20261227";
 import {
   setSelectOptions,
   getSelectValue,
@@ -12,7 +12,7 @@ import {
   getSlider,
   setSlider,
   bindActionMenu,
-} from "./components.js";
+} from "./components.js?v=20261227";
 
 let selectedLayout = "smart_split";
 let activeStageTab = "split"; // split | safezone | recent
@@ -34,6 +34,7 @@ export function getSelectedPlatformsFromPipeline() {
   if (getSwitch("pipe-plat-tiktok")) plats.push("tiktok");
   if (getSwitch("pipe-plat-youtube")) plats.push("youtube");
   if (getSwitch("pipe-plat-instagram")) plats.push("instagram");
+  if (getSwitch("pipe-plat-buffer")) plats.push("buffer");
   return plats;
 }
 
@@ -103,6 +104,7 @@ export function hydratePipeline(boot) {
   setSwitch("pipe-normalize", Boolean(config.audio?.normalize ?? true));
   setSwitch("pipe-cut-silences", Boolean(config.audio?.cut_silences ?? false));
   setSwitch("pipe-auto-post", Boolean(config.tiktok?.auto_post_after_render ?? false));
+  setSwitch("pipe-plat-buffer", Boolean(config.buffer?.enabled ?? false));
 
   syncCountModeUI();
   renderPipelinePlatformDots(platforms);
@@ -130,7 +132,7 @@ export function applyProfileDefaultsToForm(profile) {
 
 export function renderPipelinePlatformDots(platforms) {
   if (!platforms) return;
-  for (const key of ["tiktok", "youtube", "instagram"]) {
+  for (const key of ["tiktok", "youtube", "instagram", "buffer"]) {
     const dot = $(`pipe-dot-${key}`);
     if (!dot) continue;
     const connected = Boolean(platforms[key]?.connected);

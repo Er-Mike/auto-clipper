@@ -47,6 +47,7 @@ PROTECTED_FILENAMES = frozenset(
         oauth_secrets.SECRETS_FILENAME,
         "youtube_auth.json",
         "instagram_auth.json",
+        "buffer_auth.json",
         publisher.MULTI_QUEUE_FILENAME,
         publisher.MULTI_QUEUE_LOCK_FILENAME,
         "llm_keys.json",

@@ -44,6 +44,11 @@ class TestDownloaderHelpers(unittest.TestCase):
 
             # Browser cookies only
             opts_browser = downloader.build_ydl_opts(ws, cookies_from_browser="Chrome")
+            self.assertFalse(opts_browser.get("no_warnings"))
+            self.assertEqual(
+                opts_browser.get("extractor_args"),
+                {"youtube": {"player_client": ["default", "-visionos"]}},
+            )
             self.assertEqual(opts_browser.get("cookiesfrombrowser"), ("chrome",))
             self.assertNotIn("cookiefile", opts_browser)
             self.assertNotIn("download_ranges", opts_browser)

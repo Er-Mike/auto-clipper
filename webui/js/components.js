@@ -6,7 +6,7 @@
 // - Custom Pointer Range Sliders (.ui-slider)
 // - Custom Color Swatch & Studio Palette Popover (.ui-color)
 
-import { $, escapeHtml } from "./api.js";
+import { $, escapeHtml } from "./api.js?v=20261227";
 
 const selectRegistry = new Map();
 const stepperRegistry = new Map();

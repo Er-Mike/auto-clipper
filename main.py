@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import buffer_pub
 import clip_finder
 import downloader
 import instagram_pub
@@ -183,11 +184,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run-tiktok", action="store_true",
                    help="Preview the TikTok publish schedule, titles, descriptions and hashtags without uploading")
     p.add_argument("--platforms", metavar="LIST", default=None,
-                   help="Comma-separated publish platforms: tiktok,youtube,instagram (or 'all')")
+                   help="Comma-separated publish platforms: tiktok,youtube,instagram,buffer (or 'all')")
     p.add_argument("--dry-run-publish", action="store_true",
                    help="Preview multi-platform publish schedule & metadata without uploading")
     p.add_argument("--publish-status", action="store_true",
-                   help="Show connection and queue status across TikTok, YouTube Shorts, and Instagram Reels, then exit")
+                   help="Show connection and queue status across TikTok, YouTube Shorts, Instagram Reels, and Buffer, then exit")
+    p.add_argument("--post-buffer", action="store_true",
+                   help="Publish/schedule rendered clips via Buffer API automatically after the render step")
+    p.add_argument("--buffer-status", action="store_true",
+                   help="Show Buffer API key status and configured organization/channel, then exit")
+    p.add_argument("--buffer-test", action="store_true",
+                   help="Verify Buffer API key and list connected Buffer organizations and channels, then exit")
+    p.add_argument("--buffer-mode", choices=buffer_pub.POST_MODES, default=None,
+                   help="Override Buffer post mode for this run (shareNow, addToQueue, customScheduled)")
+    p.add_argument("--dry-run-buffer", action="store_true",
+                   help="Validate Buffer configuration and preview Buffer publish metadata without uploading")
     p.add_argument("--youtube-connect", action="store_true",
                    help="Authorize a YouTube channel via OAuth 2.0 + PKCE (workspace/youtube_auth.json) and exit")
     p.add_argument("--youtube-status", action="store_true",
@@ -507,6 +518,46 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             print(f"[instagram] status: configured as {acc.label} (hosting_mode={acc.hosting_mode})")
         return 0
 
+    if args.buffer_mode:
+        cfg.setdefault("buffer", {})["post_mode"] = args.buffer_mode
+
+    if args.buffer_status:
+        st = buffer_pub.get_status(root_workspace, cfg)
+        key_info = f"configured ({st['api_key_hint']}, source={st['key_source']})" if st["has_api_key"] else "not set"
+        print(f"[buffer] API key         : {key_info}")
+        print(f"[buffer] enabled         : {st['enabled']}")
+        print(f"[buffer] organization_id : {st['organization_id'] or '(not set)'}")
+        print(f"[buffer] channel_id      : {st['channel_id'] or '(not set)'}")
+        print(f"[buffer] post_mode       : {st['post_mode']}")
+        return 0
+
+    if args.buffer_test:
+        res = buffer_pub.test_connection(cfg, root_workspace)
+        if not res.get("ok"):
+            print(f"[buffer] connection test FAILED: {res.get('error') or 'unknown error'}")
+            return 1
+        orgs = res.get("organizations") or []
+        channels = res.get("channels") or []
+        print(f"[buffer] connection OK: {len(orgs)} organization(s), {len(channels)} channel(s)")
+        for org in orgs:
+            print(f"  Organization: {org.get('name') or '(unnamed)'}  id={org.get('id')}")
+        for ch in channels:
+            tt_tag = " [TikTok]" if ch.get("is_tiktok") else ""
+            flags = []
+            if ch.get("is_disconnected"):
+                flags.append("disconnected")
+            if ch.get("is_locked"):
+                flags.append("locked")
+            if ch.get("is_queue_paused"):
+                flags.append("queue_paused")
+            flag_str = f" ({', '.join(flags)})" if flags else ""
+            label = ch.get("display_name") or ch.get("name") or ch.get("id")
+            print(
+                f"  Channel: {label}{tt_tag}{flag_str}  service={ch.get('service')}  "
+                f"channel_id={ch.get('id')}  org_id={ch.get('organization_id')}"
+            )
+        return 0
+
     if args.publish_status:
         publisher.print_publish_status(root_workspace, cfg, output=output, verify_remote=False)
         return 0
@@ -548,7 +599,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 
     if args.queue_publish_now:
         tid = args.queue_publish_now.strip()
-        if tid.startswith(("yt_", "ig_")):
+        if tid.startswith(("yt_", "ig_", "buf_")):
             mp_res = publisher.run_multi_platform_tick(
                 root_workspace, cfg, output=output, target_id=tid, ignore_schedule_for_target=True
             )
@@ -609,8 +660,8 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         steps = STEPS if args.step == "all" else (args.step,)
     only = parse_only(args.only)
 
-    target_platforms = publisher.parse_platforms(args.platforms) if args.platforms else []
-    use_multi_publish = bool(target_platforms or args.dry_run_publish)
+    target_platforms = _resolve_target_platforms(args, steps)
+    use_multi_publish = bool(target_platforms or args.dry_run_publish or args.dry_run_buffer)
     if args.dry_run_publish and not target_platforms:
         target_platforms = list(publisher.PLATFORMS)
 
@@ -619,7 +670,9 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         and (
             "publish" in steps
             or args.post_tiktok
+            or args.post_buffer
             or args.dry_run_tiktok
+            or args.dry_run_buffer
             or use_multi_publish
             or ("render" in steps and bool(cfg.get("tiktok", {}).get("auto_post_after_render", False)))
         )
@@ -628,6 +681,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         want_publish
         and not args.dry_run_tiktok
         and not args.dry_run_publish
+        and not args.dry_run_buffer
         and (not use_multi_publish or "tiktok" in target_platforms)
     )
     if need_tiktok_preflight:
@@ -773,6 +827,19 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     return 0
 
 
+def _resolve_target_platforms(args: argparse.Namespace, steps: tuple[str, ...] = ()) -> list[str]:
+    plats = publisher.parse_platforms(args.platforms) if args.platforms else []
+    if args.post_buffer and "buffer" not in plats:
+        plats.append("buffer")
+    if args.dry_run_buffer and "buffer" not in plats:
+        plats.append("buffer")
+    if args.buffer_mode and "publish" in steps and not plats:
+        plats.append("buffer")
+    if args.post_tiktok and plats and "tiktok" not in plats:
+        plats.append("tiktok")
+    return plats
+
+
 def _execute_publish(
     *,
     args: argparse.Namespace,
@@ -787,8 +854,10 @@ def _execute_publish(
     label_noun: str = "clip(s)",
 ) -> bool:
     """Enqueue clips into persistent background queue (+ immediate tick if due) or block if --blocking-publish."""
-    if args.platforms or args.dry_run_publish:
-        plats = publisher.parse_platforms(args.platforms) if args.platforms else list(publisher.PLATFORMS)
+    steps_hint = STEPS if args.step == "all" else (args.step,)
+    target_plats = _resolve_target_platforms(args, steps_hint)
+    if target_plats or args.dry_run_publish or args.dry_run_buffer:
+        plats = target_plats if target_plats else list(publisher.PLATFORMS)
         summary = publisher.publish_multi_platform(
             workspace,
             output,
@@ -798,12 +867,13 @@ def _execute_publish(
             only=only,
             max_clips=max_clips,
             force=args.force,
-            dry_run=bool(args.dry_run_publish or args.dry_run_tiktok),
+            dry_run=bool(args.dry_run_publish or args.dry_run_tiktok or args.dry_run_buffer),
             lang=args.lang,
             mp4_paths=mp4_paths,
             batch_sources=batch_sources,
             tiktok_mode=args.tiktok_mode,
             tiktok_privacy=args.tiktok_privacy,
+            buffer_mode=args.buffer_mode,
             blocking=bool(args.blocking_publish),
         )
         return not any(info.get("failed", 0) > 0 for info in summary.values())

@@ -159,6 +159,33 @@ html, body {
   color: var(--text-secondary);
 }
 
+.inline-feedback {
+  margin-top: 12px;
+  padding: 9px 12px;
+  border-radius: var(--radius-ctrl);
+  border: 1px solid var(--border-input);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+.inline-feedback.is-ok {
+  background: var(--sage-tint);
+  border-color: rgba(61, 139, 104, 0.32);
+  color: var(--sage-text);
+}
+.inline-feedback.is-err {
+  background: var(--rose-tint);
+  border-color: rgba(209, 75, 90, 0.34);
+  color: var(--rose-text);
+}
+.inline-feedback.is-info {
+  background: var(--sky-tint);
+  border-color: rgba(58, 130, 168, 0.3);
+  color: var(--sky-text);
+}
+
 /* Scrollbars */
 ::-webkit-scrollbar {
   width: 8px;

@@ -115,7 +115,12 @@ def build_ydl_opts(
         "retries": 10,
         "fragment_retries": 10,
         "concurrent_fragment_downloads": 4,
-        "no_warnings": True,
+        "no_warnings": False,
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["default", "-visionos"],
+            }
+        },
     }
 
     cf_raw = str(cookies_file).strip() if cookies_file is not None else ""

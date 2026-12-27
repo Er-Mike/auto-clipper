@@ -8,7 +8,7 @@ import {
   intervalTokenFromMinutes,
   bindInlineConfirm,
   escapeHtml,
-} from "./api.js";
+} from "./api.js?v=20261227";
 import {
   setSelectOptions,
   getSelectValue,
@@ -17,27 +17,65 @@ import {
   setSwitch,
   getStepper,
   setStepper,
-} from "./components.js";
-import { getPipelineFormPayload, renderPipelinePlatformDots } from "./pipeline.js";
+} from "./components.js?v=20261227";
+import { getPipelineFormPayload, renderPipelinePlatformDots } from "./pipeline.js?v=20261227";
 
-export function hydratePublishOptions(options) {
+let loadedBufferChannels = [];
+let pubBufferToggleTouched = false;
+
+const DEFAULT_BUFFER_MODES = [
+  { value: "shareNow", label: "Share Now" },
+  { value: "addToQueue", label: "Add to Queue" },
+  { value: "customScheduled", label: "Custom Schedule" },
+];
+
+export function hydratePublishOptions(options = {}) {
   setSelectOptions("pub-interval", options.publish_intervals, "3h");
   setSelectOptions("acc-tt-mode", options.tiktok_modes, "direct");
   setSelectOptions("acc-tt-privacy", options.tiktok_privacy, "PUBLIC_TO_EVERYONE");
   setSelectOptions("acc-yt-privacy", options.youtube_privacy, "public");
   setSelectOptions("acc-yt-category", options.youtube_categories, "24");
   setSelectOptions("acc-ig-hosting", options.ig_hosting, "none");
+  setSelectOptions("acc-buf-mode", options.buffer_modes || DEFAULT_BUFFER_MODES, "shareNow");
+  setSelectOptions("acc-buf-channel", [{ value: "", label: "Click 'Test & Load Channels'..." }], "");
+}
+
+function setBufferFeedback(message, tone = "info") {
+  const el = $("acc-buf-feedback");
+  if (!el) return;
+  const clean = String(message || "").trim();
+  if (!clean) {
+    el.hidden = true;
+    el.textContent = "";
+    el.className = "inline-feedback";
+    return;
+  }
+  el.hidden = false;
+  el.textContent = clean;
+  el.className = `inline-feedback ${tone === "ok" ? "is-ok" : tone === "err" ? "is-err" : "is-info"}`;
 }
 
 export async function refreshPublishView(ctx) {
   try {
     const data = await api("/api/publish/status");
-    renderConnectionBadges(data.platforms);
-    renderPipelinePlatformDots(data.platforms);
+    const platforms = { ...(data.platforms || {}) };
+    if (!platforms.buffer && data.buffer) {
+      platforms.buffer = {
+        connected: Boolean(data.buffer.connected),
+        label: data.buffer.channel_id
+          ? `channel ${String(data.buffer.channel_id).slice(0, 14)}`
+          : data.buffer.has_api_key
+            ? "API key saved (no channel)"
+            : "not configured",
+        detail: `mode=${data.buffer.post_mode || "shareNow"}, enabled=${Boolean(data.buffer.enabled)}`,
+      };
+    }
+    renderConnectionBadges(platforms);
+    renderPipelinePlatformDots(platforms);
     renderSystemdAndBatch(data);
     renderQueueRows(data.queue || [], ctx);
     renderHistoryAndLog(data.history || [], data.scheduler_log || "");
-    fillAccountForms(data.platforms, data.config);
+    fillAccountForms(platforms, data.config || {}, data.buffer || null);
 
     const pending = (data.queue || []).filter((q) => ["pending", "uploading"].includes(q.status)).length;
     ctx?.setNavBadge("publish", pending);
@@ -50,8 +88,8 @@ function renderConnectionBadges(platforms) {
   const host = $("pub-conn-badges");
   if (!host || !platforms) return;
   host.innerHTML = "";
-  const names = { tiktok: "TikTok", youtube: "YouTube", instagram: "Instagram" };
-  for (const key of ["tiktok", "youtube", "instagram"]) {
+  const names = { tiktok: "TikTok", youtube: "YouTube", instagram: "Instagram", buffer: "Buffer" };
+  for (const key of ["tiktok", "youtube", "instagram", "buffer"]) {
     const p = platforms[key] || {};
     const pill = document.createElement("span");
     pill.className = `pill-badge ${p.connected ? "tone-sage" : ""}`;
@@ -98,19 +136,22 @@ function renderQueueRows(rows, ctx) {
   for (const item of rows) {
     const tr = document.createElement("tr");
     const status = item.status || "pending";
-    const tone =
-      status === "published" || status === "completed"
-        ? "tone-sage"
-        : status === "failed"
-          ? "tone-rose"
-          : status === "uploading"
-            ? "tone-coral"
-            : "tone-amber";
+    const upperSt = String(status).toUpperCase();
+    const isDone =
+      ["published", "completed"].includes(status) ||
+      ["PUBLISH_COMPLETE", "PUBLISHED_YOUTUBE", "SCHEDULED_YOUTUBE", "PUBLISHED_INSTAGRAM", "PUBLISHED_BUFFER", "SCHEDULED_BUFFER"].includes(upperSt);
+    const tone = isDone
+      ? "tone-sage"
+      : status === "failed"
+        ? "tone-rose"
+        : status === "uploading"
+          ? "tone-coral"
+          : "tone-amber";
 
     const id = item.id || item.item_id || "";
     const src = item._source || "tiktok";
     const sched = item.scheduled_at_local || item.scheduled_at || item.scheduled_iso || "-";
-    const clipName = item.stem || item.filename || item.title || id;
+    const clipName = item.stem || item.filename || item.file || item.title || id;
 
     tr.innerHTML = `
       <td><strong>${escapeHtml(item.platform || "tiktok")}</strong></td>
@@ -121,7 +162,7 @@ function renderQueueRows(rows, ctx) {
     `;
 
     const actions = tr.querySelector(".card-actions");
-    if (src === "tiktok" && status === "pending") {
+    if (status === "pending") {
       const pubNow = document.createElement("button");
       pubNow.type = "button";
       pubNow.className = "btn btn-secondary btn-xs";
@@ -129,28 +170,30 @@ function renderQueueRows(rows, ctx) {
       pubNow.addEventListener("click", () => runQueueAction({ action: "publish_now", source: src, item_id: id }, ctx));
       actions.appendChild(pubNow);
 
-      const whenInp = document.createElement("input");
-      whenInp.type = "text";
-      whenInp.className = "mono";
-      whenInp.placeholder = "+1h";
-      whenInp.style.width = "68px";
-      whenInp.style.height = "25px";
-      whenInp.style.fontSize = "11.5px";
-      whenInp.style.padding = "0 6px";
-      whenInp.title = "Reschedule (+30m, +2h, 18:30, now)";
+      if (src === "tiktok") {
+        const whenInp = document.createElement("input");
+        whenInp.type = "text";
+        whenInp.className = "mono";
+        whenInp.placeholder = "+1h";
+        whenInp.style.width = "68px";
+        whenInp.style.height = "25px";
+        whenInp.style.fontSize = "11.5px";
+        whenInp.style.padding = "0 6px";
+        whenInp.title = "Reschedule (+30m, +2h, 18:30, now)";
 
-      const reschedBtn = document.createElement("button");
-      reschedBtn.type = "button";
-      reschedBtn.className = "btn btn-ghost btn-xs";
-      reschedBtn.textContent = "Reschedule";
-      reschedBtn.addEventListener("click", () =>
-        runQueueAction(
-          { action: "reschedule", source: src, item_id: id, when_spec: whenInp.value.trim() || "+1h" },
-          ctx
-        )
-      );
-      actions.appendChild(whenInp);
-      actions.appendChild(reschedBtn);
+        const reschedBtn = document.createElement("button");
+        reschedBtn.type = "button";
+        reschedBtn.className = "btn btn-ghost btn-xs";
+        reschedBtn.textContent = "Reschedule";
+        reschedBtn.addEventListener("click", () =>
+          runQueueAction(
+            { action: "reschedule", source: src, item_id: id, when_spec: whenInp.value.trim() || "+1h" },
+            ctx
+          )
+        );
+        actions.appendChild(whenInp);
+        actions.appendChild(reschedBtn);
+      }
     }
 
     if (status === "failed" || status === "cancelled") {
@@ -194,7 +237,7 @@ function renderHistoryAndLog(history, logTail) {
   } else {
     for (const row of history.slice(0, 30)) {
       const tr = document.createElement("tr");
-      const clipName = row.stem || row.filename || row.key || "-";
+      const clipName = row.stem || row.filename || row.file || row.key || "-";
       const at = row.published_at || row.uploaded_at || "-";
       tr.innerHTML = `
         <td>${escapeHtml(row.platform || "tiktok")}</td>
@@ -207,10 +250,49 @@ function renderHistoryAndLog(history, logTail) {
   $("pub-scheduler-log").textContent = logTail || "No scheduler activity logged yet.";
 }
 
-function fillAccountForms(platforms, config) {
-  const tt = config.tiktok || {};
-  const yt = config.youtube || {};
-  const ig = config.instagram || {};
+function fillAccountForms(platforms, config = {}, bufferStatus = null) {
+  const tt = config?.tiktok || {};
+  const yt = config?.youtube || {};
+  const ig = config?.instagram || {};
+  const buf = { ...(config?.buffer || {}), ...(bufferStatus || {}) };
+
+  // Buffer (Public TikTok)
+  const bufConnected = Boolean(platforms?.buffer?.connected ?? buf.connected);
+  const bufStatusEl = $("acc-buf-status");
+  if (bufStatusEl) {
+    bufStatusEl.textContent = bufConnected
+      ? `Ready: ${platforms?.buffer?.label || `channel ${buf.channel_id}`}${platforms?.buffer?.detail ? ` (${platforms.buffer.detail})` : ""}`
+      : platforms?.buffer?.label || (buf.has_api_key ? "API key saved — load & select a channel" : "Not configured");
+  }
+  const bufHintEl = $("acc-buf-key-hint");
+  if (bufHintEl) {
+    bufHintEl.textContent = buf.has_api_key
+      ? `(${buf.api_key_hint || "stored"}${buf.key_source === "env" ? ", env" : ""})`
+      : "(not set)";
+  }
+  if ($("acc-buf-api-key")) $("acc-buf-api-key").value = "";
+  if ($("acc-buf-org-id")) $("acc-buf-org-id").value = buf.organization_id || "";
+  if ($("acc-buf-channel-id")) $("acc-buf-channel-id").value = buf.channel_id || "";
+  setSelectValue("acc-buf-mode", buf.post_mode || "shareNow");
+  setSwitch("acc-buf-enabled", Boolean(buf.enabled));
+  setSwitch("acc-buf-hashtags", Boolean(buf.include_hashtags ?? true));
+  if (!pubBufferToggleTouched) {
+    setSwitch("pub-use-buffer", Boolean(buf.enabled));
+  }
+  if (loadedBufferChannels.length) {
+    const targetId = buf.channel_id || getSelectValue("acc-buf-channel");
+    if (targetId && loadedBufferChannels.some((c) => c.id === targetId)) {
+      setSelectValue("acc-buf-channel", targetId);
+    }
+  } else if (buf.channel_id) {
+    setSelectOptions(
+      "acc-buf-channel",
+      [{ value: buf.channel_id, label: `Saved channel (${buf.channel_id})` }],
+      buf.channel_id
+    );
+  } else {
+    setSelectOptions("acc-buf-channel", [{ value: "", label: "Click 'Test & Load Channels'..." }], "");
+  }
 
   // TikTok
   $("acc-tt-status").textContent = platforms?.tiktok?.connected
@@ -281,18 +363,22 @@ function syncIgHostingBridge() {
 }
 
 export function initPublishView(ctx) {
-  // Pill sub-tabs
-  document.querySelectorAll("#pub-subtabs .pill-opt").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const tab = btn.dataset.pubTab;
-      document.querySelectorAll("#pub-subtabs .pill-opt").forEach((b) => {
-        b.classList.toggle("is-active", b.dataset.pubTab === tab);
-      });
-      $("pub-pane-queue").hidden = tab !== "queue";
-      $("pub-pane-tiktok").hidden = tab !== "tiktok";
-      $("pub-pane-youtube").hidden = tab !== "youtube";
-      $("pub-pane-instagram").hidden = tab !== "instagram";
-    });
+  // Pill sub-tabs (data-driven across all #pub-subtabs buttons -> #pub-pane-<tab>)
+  const subtabButtons = Array.from(document.querySelectorAll("#pub-subtabs .pill-opt[data-pub-tab]"));
+  const switchPublishSubtab = (tab) => {
+    for (const btn of subtabButtons) {
+      const name = btn.dataset.pubTab;
+      btn.classList.toggle("is-active", name === tab);
+      const pane = $(`pub-pane-${name}`);
+      if (pane) pane.hidden = name !== tab;
+    }
+  };
+  for (const btn of subtabButtons) {
+    btn.addEventListener("click", () => switchPublishSubtab(btn.dataset.pubTab));
+  }
+
+  $("pub-use-buffer").addEventListener("change", () => {
+    pubBufferToggleTouched = true;
   });
 
   $("pub-refresh-btn").addEventListener("click", () => refreshPublishView(ctx));
@@ -302,6 +388,7 @@ export function initPublishView(ctx) {
     if (getSwitch("pub-use-tiktok")) platforms.push("tiktok");
     if (getSwitch("pub-use-youtube")) platforms.push("youtube");
     if (getSwitch("pub-use-instagram")) platforms.push("instagram");
+    if (getSwitch("pub-use-buffer")) platforms.push("buffer");
     if (!platforms.length) {
       toast("Enable at least one platform", "err");
       return;
@@ -357,6 +444,158 @@ export function initPublishView(ctx) {
       toast(`Cleaned ${res.cleaned} batch slot(s) (${formatBytes(res.freed_bytes)})`, "ok");
       await refreshPublishView(ctx);
     } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  // Buffer (Public TikTok) account save / test & load channels / clear key
+  const saveBuffer = async (overrides = {}) => {
+    const typedKey = $("acc-buf-api-key").value.trim();
+    const res = await api("/api/publish/config/buffer", {
+      method: "POST",
+      body: {
+        api_key: typedKey || null,
+        enabled: getSwitch("acc-buf-enabled"),
+        organization_id: $("acc-buf-org-id").value.trim(),
+        channel_id: $("acc-buf-channel-id").value.trim(),
+        post_mode: getSelectValue("acc-buf-mode") || "shareNow",
+        include_hashtags: getSwitch("acc-buf-hashtags"),
+        ...overrides,
+      },
+    });
+    setSwitch("pipe-plat-buffer", Boolean(res.config?.enabled));
+    return res;
+  };
+
+  $("acc-buf-channel").addEventListener("change", (e) => {
+    const chId = e.detail?.value || "";
+    const ch = loadedBufferChannels.find((c) => c.id === chId);
+    if (ch) {
+      $("acc-buf-channel-id").value = ch.id;
+      $("acc-buf-org-id").value = ch.organization_id || "";
+    }
+  });
+
+  $("acc-buf-save-btn").addEventListener("click", async () => {
+    try {
+      const res = await saveBuffer();
+      const cfg = res.config || {};
+      const msg = cfg.has_api_key
+        ? cfg.channel_id
+          ? `Buffer settings saved (key ${cfg.api_key_hint || "stored"}, channel ${cfg.channel_id}, mode ${cfg.post_mode}).`
+          : `Buffer API key saved (${cfg.api_key_hint || "stored"}). Click "Test & Load Channels" to select a channel.`
+        : "Buffer settings saved (no API key stored yet).";
+      setBufferFeedback(msg, "ok");
+      toast("Buffer settings saved", "ok");
+      await refreshPublishView(ctx);
+    } catch (err) {
+      setBufferFeedback(err.message, "err");
+      toast(err.message, "err");
+    }
+  });
+
+  $("acc-buf-test-btn").addEventListener("click", async () => {
+    const btn = $("acc-buf-test-btn");
+    const origLabel = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Testing...";
+    setBufferFeedback("Connecting to Buffer API and loading channels...", "info");
+    try {
+      const typedKey = $("acc-buf-api-key").value.trim();
+      const res = await api("/api/publish/buffer/test", {
+        method: "POST",
+        body: typedKey ? { api_key: typedKey } : {},
+      });
+      if (!res.ok) {
+        const errMsg = res.error || "Buffer connection failed.";
+        setBufferFeedback(errMsg, "err");
+        toast(errMsg, "err");
+        return;
+      }
+      const channels = res.channels || [];
+      loadedBufferChannels = channels;
+      if (!channels.length) {
+        setSelectOptions("acc-buf-channel", [{ value: "", label: "No connected channels found" }], "");
+        setBufferFeedback(
+          `Connected (${(res.organizations || []).length} organization(s)), but no Buffer channels are connected yet.`,
+          "info"
+        );
+        toast("Connected to Buffer, no channels found", "info");
+        if (typedKey) {
+          await saveBuffer();
+          await refreshPublishView(ctx);
+        }
+        return;
+      }
+
+      const opts = channels.map((ch) => {
+        const tag = ch.is_tiktok ? "[TikTok] " : `[${ch.service || "channel"}] `;
+        const title = ch.display_name || ch.name || ch.id;
+        const flags = [];
+        if (ch.organization_name) flags.push(ch.organization_name);
+        if (ch.is_disconnected) flags.push("disconnected");
+        if (ch.is_locked) flags.push("locked");
+        return {
+          value: ch.id,
+          label: `${tag}${title}`,
+          hint: flags.join(" • "),
+        };
+      });
+
+      const currentId = $("acc-buf-channel-id").value.trim();
+      const tiktokChannels = channels.filter((c) => c.is_tiktok);
+      let picked = channels.find((c) => c.id === currentId) || null;
+      if (!picked) {
+        if (tiktokChannels.length === 1) {
+          picked = tiktokChannels[0];
+        } else if (tiktokChannels.length > 1) {
+          picked = tiktokChannels.find((c) => !c.is_disconnected) || tiktokChannels[0];
+        } else {
+          picked = channels[0];
+        }
+      }
+
+      setSelectOptions("acc-buf-channel", opts, picked ? picked.id : "");
+      if (picked) {
+        $("acc-buf-channel-id").value = picked.id;
+        $("acc-buf-org-id").value = picked.organization_id || "";
+      }
+
+      await saveBuffer({
+        organization_id: picked ? picked.organization_id || "" : $("acc-buf-org-id").value.trim(),
+        channel_id: picked ? picked.id : $("acc-buf-channel-id").value.trim(),
+      });
+
+      const ttCount = tiktokChannels.length;
+      setBufferFeedback(
+        `Loaded ${channels.length} channel(s) (${ttCount} TikTok).${picked ? ` Selected ${picked.display_name || picked.name || picked.id} and saved org/channel IDs.` : ""}`,
+        "ok"
+      );
+      toast(
+        picked
+          ? `Buffer connected — selected ${picked.is_tiktok ? "TikTok " : ""}${picked.display_name || picked.name || picked.id}`
+          : `Buffer connected — loaded ${channels.length} channel(s)`,
+        "ok"
+      );
+      await refreshPublishView(ctx);
+    } catch (err) {
+      setBufferFeedback(err.message, "err");
+      toast(err.message, "err");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = origLabel;
+    }
+  });
+
+  bindInlineConfirm($("acc-buf-disconnect-btn"), "Confirm Clear?", async () => {
+    try {
+      await api("/api/publish/disconnect/buffer", { method: "POST" });
+      loadedBufferChannels = [];
+      setBufferFeedback("Stored Buffer API key cleared from workspace/buffer_auth.json.", "info");
+      toast("Buffer API key cleared", "info");
+      await refreshPublishView(ctx);
+    } catch (err) {
+      setBufferFeedback(err.message, "err");
       toast(err.message, "err");
     }
   });

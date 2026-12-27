@@ -32,6 +32,7 @@ class TestCoreContracts(unittest.TestCase):
             ".queue.lock",
             "youtube_auth.json",
             "instagram_auth.json",
+            "buffer_auth.json",
             "publish_queue.json",
             ".publish_queue.lock",
             "oauth_secrets.json",

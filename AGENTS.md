@@ -34,7 +34,7 @@ The pipeline is divided into **5 sequential steps** orchestrated by `main.py` (p
   - `workspace/oauth_secrets.json` — Contains local OAuth app credentials for TikTok (`client_key`, `client_secret`) and YouTube (`client_id`, `client_secret`) (permissions `0600`).
   - `workspace/tiktok_auth.json` — Contains `access_token`, `refresh_token`, `open_id`, and creator metadata (permissions `0600`).
   - `workspace/tiktok_queue.json` — Contains the history of already published clips (`history`) and the scheduled queue (`schedule`).
-  - Also protect `workspace/youtube_auth.json`, `workspace/instagram_auth.json`, `workspace/publish_queue.json`, `workspace/llm_keys.json`, and `workspace/creator_profiles.json`.
+  - Also protect `workspace/youtube_auth.json`, `workspace/instagram_auth.json`, `workspace/buffer_auth.json` (`0600`), `workspace/publish_queue.json`, `workspace/llm_keys.json`, and `workspace/creator_profiles.json`.
   These files **must never be deleted, emptied, moved, or overwritten** during pipeline runs, refactoring, debugging, or `workspace/` cleanups.
 - **No full wipe of `workspace/`**: never run `rm -rf workspace/`, `shutil.rmtree(workspace)`, or blind folder reset scripts. Any `workspace/` cleanup/reset function or command (in `downloader.py`, `main.py`, `web_api.py`, `scheduler.py`, `gui.py`, or from the terminal) must **explicitly exclude** `oauth_secrets.json`, `tiktok_auth.json`, `tiktok_queue.json`, and all other protected auth/key/profile files.
 - **Name and path stability**: never rename `OAUTH_SECRETS_FILENAME` (`"oauth_secrets.json"`), `AUTH_FILENAME` (`"tiktok_auth.json"`), or `QUEUE_FILENAME` (`"tiktok_queue.json"`) or change their directory without an automatic backward-compatible migration of existing files.
@@ -87,6 +87,7 @@ auto-clipper/
 │   ├── oauth_secrets.json       # Local OAuth app credentials for TikTok/YouTube (permissions 0600, PROTECTED)
 │   ├── tiktok_auth.json         # Locally saved TikTok OAuth 2.0 tokens (permissions 0600, PROTECTED)
 │   ├── tiktok_queue.json        # TikTok publish history and scheduled queue (PROTECTED)
+│   ├── buffer_auth.json         # Locally saved Buffer API key (permissions 0600, PROTECTED)
 │   ├── prompts/prompt_XX.txt    # Chunked prompts for --mode manual
 │   ├── subs/<NN>_<title>.ass    # ASS subtitles generated for each clip
 │   ├── split_preview.png        # Split layout preview or smart_split contact sheet

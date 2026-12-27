@@ -21,11 +21,12 @@ import time
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Body, FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+import buffer_pub
 import clip_finder
 import downloader
 import instagram_pub
@@ -107,7 +108,7 @@ PROTECTED_WORKSPACE_FILES = scheduler.PROTECTED_FILENAMES
 TOKEN_SPLIT_RE = re.compile(r"(\r\n|\n|\r)")
 BATCH_PROGRESS_RE = re.compile(r"\[batch\s+(\d+)/(\d+)\]")
 STEP_PREFIX_RE = re.compile(
-    r"\[(download|transcribe|find|reframe|render|cover|audio|tiktok|youtube|instagram|publish|scheduler)\]",
+    r"\[(download|transcribe|find|reframe|render|cover|audio|tiktok|youtube|instagram|buffer|publish|scheduler)\]",
     re.IGNORECASE,
 )
 PIPELINE_STEP_ORDER = ("download", "transcribe", "find", "render", "publish")
@@ -122,6 +123,7 @@ _PREFIX_TO_STEP = {
     "tiktok": "publish",
     "youtube": "publish",
     "instagram": "publish",
+    "buffer": "publish",
     "publish": "publish",
     "scheduler": "publish",
 }
@@ -197,6 +199,8 @@ def _protected_workspace_paths(workspace: Path) -> set[Path]:
         oauth_secrets.secrets_path(workspace).resolve(),
         (workspace / youtube_pub.AUTH_FILENAME).resolve(),
         (workspace / instagram_pub.AUTH_FILENAME).resolve(),
+        (workspace / buffer_pub.AUTH_FILENAME).resolve(),
+        buffer_pub.auth_path(workspace).resolve(),
         (workspace / publisher.MULTI_QUEUE_FILENAME).resolve(),
         (workspace / publisher.MULTI_QUEUE_LOCK_FILENAME).resolve(),
         (workspace / llm_client.KEYS_FILENAME).resolve(),
@@ -330,6 +334,7 @@ def _safe_config_snapshot(cfg: dict[str, Any], ws: Path) -> dict[str, Any]:
     tt_key, tt_secret, tt_redirect = oauth_secrets.resolve_tiktok_credentials(tcfg, workspace=ws)
     yt_client_id, yt_secret, yt_redirect = oauth_secrets.resolve_youtube_credentials(cfg, workspace=ws)
     ig_auth = instagram_pub.load_auth(ws)
+    buf_status = buffer_pub.get_status(ws, cfg)
     lcfg = cfg.get("llm", {})
     ocfg = cfg.get("ollama", {})
     dcfg = cfg.get("download", {}) if isinstance(cfg.get("download"), dict) else {}
@@ -416,6 +421,19 @@ def _safe_config_snapshot(cfg: dict[str, Any], ws: Path) -> dict[str, Any]:
             "has_s3_secret_access_key": bool(
                 isinstance(ig_auth, dict) and (ig_auth.get("s3_secret_access_key") or "").strip()
             ),
+        },
+        "buffer": {
+            "has_api_key": buf_status["has_api_key"],
+            "api_key_hint": buf_status["api_key_hint"],
+            "key_source": buf_status["key_source"],
+            "enabled": buf_status["enabled"],
+            "organization_id": buf_status["organization_id"],
+            "channel_id": buf_status["channel_id"],
+            "post_mode": buf_status["post_mode"],
+            "connected": bool(buf_status["configured"]),
+            "scheduling_type": buf_status["scheduling_type"],
+            "include_hashtags": buf_status["include_hashtags"],
+            "thumbnail_offset_ms": buf_status["thumbnail_offset_ms"],
         },
     }
 
@@ -871,6 +889,21 @@ class InstagramConfigRequest(BaseModel):
     s3_secret_access_key: str | None = None
 
 
+class BufferConfigRequest(BaseModel):
+    api_key: str | None = None
+    clear_api_key: bool = False
+    enabled: bool | None = None
+    organization_id: str | None = None
+    channel_id: str | None = None
+    post_mode: str | None = None
+    include_hashtags: bool | None = None
+    thumbnail_offset_ms: int | None = None
+
+
+class BufferTestRequest(BaseModel):
+    api_key: str | None = None
+
+
 class QueueActionRequest(BaseModel):
     action: str  # publish_now | reschedule | retry | remove | clear_failed | run_tick
     source: str = "tiktok"  # tiktok | multi
@@ -936,7 +969,14 @@ def index() -> Response:
     idx = WEBUI_DIR / "index.html"
     if not idx.exists():
         raise HTTPException(status_code=500, detail="webui/index.html missing.")
-    return FileResponse(idx, media_type="text/html", headers={"Cache-Control": "no-cache"})
+    return FileResponse(
+        idx,
+        media_type="text/html",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -985,6 +1025,11 @@ def api_bootstrap() -> dict[str, Any]:
             "youtube_privacy": list(youtube_pub.PRIVACY_STATUSES),
             "youtube_categories": YOUTUBE_CATEGORY_OPTIONS,
             "ig_hosting": IG_HOSTING_OPTIONS,
+            "buffer_modes": [
+                {"value": "shareNow", "label": "Share Now"},
+                {"value": "addToQueue", "label": "Add to Queue"},
+                {"value": "customScheduled", "label": "Custom Schedule"},
+            ],
             "llm_providers": list(llm_client.PROVIDER_CHOICES),
             "hook_positions": list(profiles.HOOK_POSITIONS),
             "hook_sources": list(profiles.HOOK_SOURCES),
@@ -1130,7 +1175,7 @@ def _build_main_command(req: RunPipelineRequest) -> tuple[list[str], bool, bool]
         or req.dry_run
         or (req.step in ("all", "render") and req.auto_post)
     )
-    selected_platforms = [p for p in req.platforms if p in ("tiktok", "youtube", "instagram")]
+    selected_platforms = [p for p in req.platforms if p in ("tiktok", "youtube", "instagram", "buffer")]
     use_multi_platforms = bool(
         want_publish
         and (
@@ -1606,7 +1651,7 @@ def api_clips_rendered() -> dict[str, Any]:
         dur = review_utils.probe_video_duration(item.mp4_path)
         previews = {
             plat: publisher.format_platform_preview(plat, item, cfg)
-            for plat in ("tiktok", "youtube", "instagram")
+            for plat in publisher.PLATFORMS
         }
         result.append(
             {
@@ -1668,7 +1713,7 @@ def api_save_rendered_metadata(stem: str, req: ClipMetadataRequest) -> dict[str,
     caption = clip_finder.compose_tiktok_caption(clip_dict)
     if items:
         caption = items[0].caption
-        previews = {plat: publisher.format_platform_preview(plat, items[0], cfg) for plat in ("tiktok", "youtube", "instagram")}
+        previews = {plat: publisher.format_platform_preview(plat, items[0], cfg) for plat in publisher.PLATFORMS}
     return {
         "ok": True,
         "stem": stem,
@@ -1720,7 +1765,7 @@ def api_regenerate_rendered_copy(stem: str) -> dict[str, Any]:
     renderer.write_post_files(out, stem, enriched, cfg)
     items = tiktok.collect_post_items(ws, out, cfg, mp4_paths=[mp4_path], require_mp4=True)
     previews = (
-        {plat: publisher.format_platform_preview(plat, items[0], cfg) for plat in ("tiktok", "youtube", "instagram")}
+        {plat: publisher.format_platform_preview(plat, items[0], cfg) for plat in publisher.PLATFORMS}
         if items
         else {}
     )
@@ -1779,7 +1824,16 @@ def api_publish_status() -> dict[str, Any]:
             row.setdefault("platform", "tiktok")
             unified_history.append(row)
     for key, h in (multi_snap.get("history") or {}).items():
-        if isinstance(h, dict):
+        if not isinstance(h, dict):
+            continue
+        if key in publisher.NON_TIKTOK_PLATFORMS:
+            for sig, entry in h.items():
+                if isinstance(entry, dict):
+                    row = dict(entry)
+                    row.setdefault("key", sig)
+                    row.setdefault("platform", key)
+                    unified_history.append(row)
+        else:
             row = dict(h)
             row.setdefault("key", key)
             unified_history.append(row)
@@ -1788,10 +1842,12 @@ def api_publish_status() -> dict[str, Any]:
         reverse=True,
     )
 
+    safe_cfg = _safe_config_snapshot(cfg, ws)
     rendered_count = len(list(out.glob("*.mp4"))) if out.exists() else 0
     return {
         "platforms": statuses,
-        "config": _safe_config_snapshot(cfg, ws),
+        "buffer": safe_cfg["buffer"],
+        "config": safe_cfg,
         "queue": unified_queue,
         "history": unified_history[:120],
         "systemd": systemd_status,
@@ -1933,6 +1989,69 @@ def api_save_instagram_config(req: InstagramConfigRequest) -> dict[str, Any]:
     return {"ok": True, "config": _safe_config_snapshot(cfg, ws)["instagram"]}
 
 
+@app.post("/api/publish/config/buffer")
+def api_save_buffer_config(req: BufferConfigRequest) -> dict[str, Any]:
+    """Save Buffer API key strictly to workspace/buffer_auth.json (0600) and non-secret settings surgically to config.json."""
+    prior_cfg = _load_config()
+    ws = _workspace_dir(prior_cfg)
+
+    if req.clear_api_key:
+        buffer_pub.clear_api_key(ws)
+    elif req.api_key is not None:
+        cleaned_key = req.api_key.strip()
+        if cleaned_key and not cleaned_key.startswith("••••"):
+            buffer_pub.save_api_key(ws, cleaned_key)
+
+    def _apply(raw: dict[str, Any]) -> None:
+        bcfg = raw.get("buffer") if isinstance(raw.get("buffer"), dict) else {}
+        bcfg.setdefault("_note", "Automated public publishing via Buffer API (bypasses TikTok Sandbox SELF_ONLY limit).")
+        bcfg.setdefault("api_url", buffer_pub.DEFAULT_API_URL)
+        bcfg.setdefault("upload_url", buffer_pub.DEFAULT_UPLOAD_URL)
+        bcfg.setdefault("scheduling_type", "automatic")
+        bcfg.setdefault("include_hashtags", True)
+        bcfg.setdefault("thumbnail_offset_ms", 1000)
+        bcfg.setdefault("timeout_seconds", buffer_pub.DEFAULT_TIMEOUT_SECONDS)
+        if req.enabled is not None:
+            bcfg["enabled"] = bool(req.enabled)
+        else:
+            bcfg.setdefault("enabled", False)
+        if req.organization_id is not None:
+            bcfg["organization_id"] = req.organization_id.strip()
+        else:
+            bcfg.setdefault("organization_id", "")
+        if req.channel_id is not None:
+            bcfg["channel_id"] = req.channel_id.strip()
+        else:
+            bcfg.setdefault("channel_id", "")
+        if req.post_mode is not None:
+            mode = req.post_mode.strip()
+            bcfg["post_mode"] = mode if mode in buffer_pub.POST_MODES else "shareNow"
+        else:
+            bcfg.setdefault("post_mode", "shareNow")
+        if req.include_hashtags is not None:
+            bcfg["include_hashtags"] = bool(req.include_hashtags)
+        if req.thumbnail_offset_ms is not None:
+            bcfg["thumbnail_offset_ms"] = max(0, int(req.thumbnail_offset_ms))
+        bcfg.pop("api_key", None)  # never store Buffer API key in config.json
+        raw["buffer"] = bcfg
+
+    cfg = _mutate_config(_apply)
+    return {"ok": True, "config": _safe_config_snapshot(cfg, ws)["buffer"]}
+
+
+@app.post("/api/publish/buffer/test")
+def api_publish_buffer_test(req: BufferTestRequest | None = Body(default=None)) -> dict[str, Any]:
+    """Verify Buffer API key and list connected Buffer organizations & channels."""
+    cfg = _load_config()
+    ws = _workspace_dir(cfg)
+    key_override: str | None = None
+    if req is not None and req.api_key:
+        cleaned = req.api_key.strip()
+        if cleaned and not cleaned.startswith("••••"):
+            key_override = cleaned
+    return buffer_pub.test_connection(cfg, ws, api_key_override=key_override)
+
+
 @app.post("/api/publish/connect/{platform}")
 def api_publish_connect(platform: str) -> dict[str, Any]:
     if platform == "tiktok":
@@ -1966,6 +2085,14 @@ def api_publish_verify(platform: str) -> dict[str, Any]:
             if acc is None:
                 return {"ok": False, "message": "Missing Instagram User ID or Access Token."}
             return {"ok": True, "message": f"Verified Instagram account: {acc.label} (hosting: {acc.hosting_mode})"}
+        if platform == "buffer":
+            res = buffer_pub.test_connection(cfg, ws)
+            if not res.get("ok"):
+                return {"ok": False, "message": res.get("error") or "Buffer connection failed."}
+            return {
+                "ok": True,
+                "message": f"Verified Buffer API ({len(res.get('organizations', []))} org(s), {len(res.get('channels', []))} channel(s))",
+            }
     except Exception as exc:
         return {"ok": False, "message": tiktok._sanitize_error(str(exc))}
     raise HTTPException(status_code=400, detail="Unknown platform.")
@@ -1993,6 +2120,8 @@ def api_publish_disconnect(platform: str) -> dict[str, Any]:
         youtube_pub.disconnect_account(ws, cfg)
     elif platform == "instagram":
         instagram_pub.disconnect_account(ws)
+    elif platform == "buffer":
+        buffer_pub.clear_api_key(ws)
     else:
         raise HTTPException(status_code=400, detail="Unknown platform.")
     return {"ok": True}
@@ -2290,6 +2419,14 @@ def api_workspace_batch_cache_clean() -> dict[str, Any]:
     return {"ok": not errors, "cleaned": cleaned_count, "freed_bytes": freed_bytes, "errors": errors}
 
 
-# Mount static frontend assets (CSS & JS modules)
+class _NoCacheStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope) -> Response:
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
+        return response
+
+
+# Mount static frontend assets (CSS & JS modules) without stale browser/WebView caching
 if WEBUI_DIR.exists():
-    app.mount("/static", StaticFiles(directory=str(WEBUI_DIR)), name="static")
+    app.mount("/static", _NoCacheStaticFiles(directory=str(WEBUI_DIR)), name="static")

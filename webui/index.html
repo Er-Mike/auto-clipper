@@ -14,7 +14,7 @@
       }
     } catch (_) {}
   </script>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261227" />
 </head>
 <body>
   <div class="app-shell">
@@ -310,6 +310,11 @@
                     <span class="status-dot" id="pipe-dot-instagram"></span>
                     <span>Instagram</span>
                     <button type="button" class="ui-switch is-sm" id="pipe-plat-instagram" role="switch" aria-checked="false"></button>
+                  </div>
+                  <div class="plat-switch-chip">
+                    <span class="status-dot" id="pipe-dot-buffer"></span>
+                    <span>Buffer</span>
+                    <button type="button" class="ui-switch is-sm" id="pipe-plat-buffer" role="switch" aria-checked="false"></button>
                   </div>
                 </div>
 
@@ -654,6 +659,7 @@
                     <button type="button" class="pill-opt is-active" data-plat-preview="tiktok">TikTok</button>
                     <button type="button" class="pill-opt" data-plat-preview="youtube">YouTube</button>
                     <button type="button" class="pill-opt" data-plat-preview="instagram">Instagram</button>
+                    <button type="button" class="pill-opt" data-plat-preview="buffer">Buffer</button>
                   </div>
                 </div>
                 <div class="formatted-preview-well" id="clips-formatted-preview">Select a rendered clip to preview platform formatting.</div>
@@ -669,6 +675,7 @@
           <div class="subtab-bar">
             <div class="pill-group" id="pub-subtabs">
               <button type="button" class="pill-opt is-active" data-pub-tab="queue">Queue &amp; Scheduler</button>
+              <button type="button" class="pill-opt" data-pub-tab="buffer">Buffer (Public TikTok)</button>
               <button type="button" class="pill-opt" data-pub-tab="tiktok">TikTok</button>
               <button type="button" class="pill-opt" data-pub-tab="youtube">YouTube Shorts</button>
               <button type="button" class="pill-opt" data-pub-tab="instagram">Instagram Reels</button>
@@ -703,6 +710,10 @@
                   <div class="plat-switch-chip">
                     <span>Instagram Reels</span>
                     <button type="button" class="ui-switch is-sm" id="pub-use-instagram" role="switch" aria-checked="false"></button>
+                  </div>
+                  <div class="plat-switch-chip">
+                    <span>Buffer</span>
+                    <button type="button" class="ui-switch is-sm" id="pub-use-buffer" role="switch" aria-checked="false"></button>
                   </div>
                 </div>
 
@@ -786,6 +797,62 @@
               <div class="studio-card">
                 <div class="card-head"><h2 class="card-title">Scheduler Log</h2></div>
                 <pre class="formatted-preview-well mono" id="pub-scheduler-log" style="margin: 0; max-height: 220px;">No scheduler activity yet.</pre>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-tab: Buffer (Public TikTok) -->
+          <div id="pub-pane-buffer" class="narrow-container" hidden>
+            <div class="studio-card">
+              <div class="card-head">
+                <div>
+                  <h2 class="card-title">Buffer (Public TikTok)</h2>
+                  <p class="helper-text" id="acc-buf-status">Checking configuration...</p>
+                </div>
+                <div class="card-actions">
+                  <button type="button" class="btn btn-secondary btn-sm" id="acc-buf-test-btn">Test &amp; Load Channels</button>
+                  <button type="button" class="btn btn-danger-soft btn-sm" id="acc-buf-disconnect-btn">Clear Key</button>
+                </div>
+              </div>
+
+              <div class="grid-3">
+                <label class="field">
+                  <span class="field-label">Buffer API key <span class="mono dim-text" id="acc-buf-key-hint"></span></span>
+                  <input type="password" id="acc-buf-api-key" placeholder="Leave blank to keep stored" autocomplete="off" />
+                </label>
+                <div class="field">
+                  <span class="field-label">Channel</span>
+                  <div class="ui-select" id="acc-buf-channel"></div>
+                </div>
+                <div class="field">
+                  <span class="field-label">Post mode</span>
+                  <div class="ui-select" id="acc-buf-mode"></div>
+                </div>
+                <label class="field">
+                  <span class="field-label">Organization ID</span>
+                  <input type="text" id="acc-buf-org-id" class="mono" placeholder="Auto-filled from selected channel" />
+                </label>
+                <label class="field">
+                  <span class="field-label">Channel ID</span>
+                  <input type="text" id="acc-buf-channel-id" class="mono" placeholder="Auto-filled from selected channel" />
+                </label>
+              </div>
+
+              <div class="toggles-grid" style="margin-top: 14px;">
+                <div class="switch-row">
+                  <button type="button" class="ui-switch" id="acc-buf-enabled" role="switch" aria-checked="false"></button>
+                  <span>Enable Buffer publishing by default</span>
+                </div>
+                <div class="switch-row">
+                  <button type="button" class="ui-switch" id="acc-buf-hashtags" role="switch" aria-checked="true"></button>
+                  <span>Include hashtags in Buffer captions</span>
+                </div>
+              </div>
+
+              <div class="inline-feedback" id="acc-buf-feedback" role="status" aria-live="polite" hidden></div>
+
+              <div style="margin-top: 16px;">
+                <button type="button" class="btn btn-primary" id="acc-buf-save-btn">Save Buffer Settings</button>
               </div>
             </div>
           </div>
@@ -1293,6 +1360,6 @@
 
   <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
 
-  <script type="module" src="/static/js/main.js"></script>
+  <script type="module" src="/static/js/main.js?v=20261227"></script>
 </body>
 </html>

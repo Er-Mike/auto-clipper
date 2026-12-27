@@ -302,5 +302,18 @@
     "public_base_url": "",
     "cleanup_after_publish": true,
     "publish_interval_minutes": 180
+  },
+  "buffer": {
+    "_note": "Automated public publishing via Buffer API (bypasses TikTok Sandbox SELF_ONLY limit).",
+    "enabled": false,
+    "api_url": "https://api.buffer.com",
+    "upload_url": "https://uploads.buffer.com/uploads",
+    "organization_id": "6b304d793dd79365e5f53c7f",
+    "channel_id": "6b304dc701be4a856c11cdb8",
+    "post_mode": "shareNow",
+    "scheduling_type": "automatic",
+    "include_hashtags": true,
+    "thumbnail_offset_ms": 1000,
+    "timeout_seconds": 180
   }
 }

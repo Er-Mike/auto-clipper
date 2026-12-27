@@ -9,7 +9,7 @@ Design:
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 import fcntl
 import json
 from pathlib import Path
@@ -17,17 +17,24 @@ import secrets
 import time
 from typing import Iterator
 
+import buffer_pub
 import instagram_pub
 import tiktok
 import youtube_pub
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-PLATFORMS = ("tiktok", "youtube", "instagram")
-NON_TIKTOK_PLATFORMS = ("youtube", "instagram")
+PLATFORMS = ("tiktok", "youtube", "instagram", "buffer")
+NON_TIKTOK_PLATFORMS = ("youtube", "instagram", "buffer")
 
 MULTI_QUEUE_FILENAME = "publish_queue.json"
 MULTI_QUEUE_LOCK_FILENAME = ".publish_queue.lock"
-TERMINAL_PUBLISHED_STATUSES = ("PUBLISHED_YOUTUBE", "SCHEDULED_YOUTUBE", "PUBLISHED_INSTAGRAM")
+TERMINAL_PUBLISHED_STATUSES = (
+    "PUBLISHED_YOUTUBE",
+    "SCHEDULED_YOUTUBE",
+    "PUBLISHED_INSTAGRAM",
+    "PUBLISHED_BUFFER",
+    "SCHEDULED_BUFFER",
+)
 ACTIVE_QUEUE_STATUSES = ("pending", "uploading")
 
 _PLATFORM_ALIASES = {
@@ -42,6 +49,9 @@ _PLATFORM_ALIASES = {
     "instagram": "instagram",
     "reels": "instagram",
     "instagram_reels": "instagram",
+    "buf": "buffer",
+    "buffer": "buffer",
+    "buffer_tiktok": "buffer",
 }
 
 _TRANSIENT_TOKENS = (
@@ -111,6 +121,17 @@ def format_platform_preview(platform: str, item: tiktok.PostItem, cfg: dict) -> 
             "share_to_feed": bool(icfg.get("share_to_feed", True)),
             "hosting_mode": str(icfg.get("hosting_mode") or "none"),
         }
+    if platform == "buffer":
+        bcfg = buffer_pub.buffer_cfg(cfg)
+        caption = buffer_pub.format_buffer_caption(item, cfg)
+        return {
+            "platform": "buffer",
+            "title": item.post_title or item.stem,
+            "caption": caption,
+            "post_mode": str(bcfg.get("post_mode") or "shareNow"),
+            "channel_id": str(bcfg.get("channel_id") or ""),
+            "organization_id": str(bcfg.get("organization_id") or ""),
+        }
     tcfg = cfg.get("tiktok", {})
     return {
         "platform": "tiktok",
@@ -152,9 +173,9 @@ def _queue_lock(workspace: Path) -> Iterator[None]:
 
 def _empty_queue() -> dict:
     return {
-        "history": {"youtube": {}, "instagram": {}},
+        "history": {p: {} for p in NON_TIKTOK_PLATFORMS},
         "schedule": [],
-        "last_uploaded_epoch": {"youtube": 0.0, "instagram": 0.0},
+        "last_uploaded_epoch": {p: 0.0 for p in NON_TIKTOK_PLATFORMS},
     }
 
 
@@ -259,16 +280,28 @@ def _platform_default_interval(platform: str, cfg: dict) -> float:
         return float(youtube_pub.youtube_cfg(cfg).get("publish_interval_minutes", 180))
     if platform == "instagram":
         return float(instagram_pub.instagram_cfg(cfg).get("publish_interval_minutes", 180))
+    if platform == "buffer":
+        bcfg = buffer_pub.buffer_cfg(cfg)
+        if "publish_interval_minutes" in bcfg:
+            return float(bcfg["publish_interval_minutes"])
+        return float(cfg.get("tiktok", {}).get("publish_interval_minutes", 180))
     return float(cfg.get("tiktok", {}).get("publish_interval_minutes", 180))
 
 
 def _new_entry_id(platform: str) -> str:
-    prefix = {"youtube": "yt", "instagram": "ig"}.get(platform, "mp")
+    prefix = {"youtube": "yt", "instagram": "ig", "buffer": "buf"}.get(platform, "mp")
     return f"{prefix}_{int(time.time())}_{secrets.token_hex(3)}"
 
 
-def _build_entry(platform: str, item: tiktok.PostItem, scheduled_epoch: float, status: str = "pending") -> dict:
-    return {
+def _build_entry(
+    platform: str,
+    item: tiktok.PostItem,
+    scheduled_epoch: float,
+    status: str = "pending",
+    *,
+    post_mode: str = "",
+) -> dict:
+    entry = {
         "id": _new_entry_id(platform),
         "platform": platform,
         "file": item.mp4_path.name,
@@ -288,6 +321,9 @@ def _build_entry(platform: str, item: tiktok.PostItem, scheduled_epoch: float, s
         "next_retry_epoch": 0.0,
         "source_batch_dir": item.source_batch_dir,
     }
+    if post_mode:
+        entry["post_mode"] = post_mode
+    return entry
 
 
 def _next_slot_anchor(qd: dict, platform: str, now: float, interval_sec: float) -> float:
@@ -336,6 +372,21 @@ def _execute_non_tiktok_entry(
         )
     if platform == "instagram":
         return instagram_pub.publish_single_video(workspace, cfg, item, dry_run=False)
+    if platform == "buffer":
+        eff_mode = str(entry.get("post_mode") or buffer_pub.buffer_cfg(cfg).get("post_mode") or "shareNow").strip()
+        sched_iso: str | None = None
+        if publish_at_epoch is not None:
+            sched_iso = datetime.fromtimestamp(float(publish_at_epoch), tz=timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
+            if eff_mode not in buffer_pub.POST_MODES:
+                eff_mode = "customScheduled"
+        elif eff_mode == "customScheduled":
+            target_ep = max(float(entry.get("scheduled_epoch") or 0.0), time.time() + 120.0)
+            sched_iso = datetime.fromtimestamp(target_ep, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return buffer_pub.publish_single_video(
+            workspace, cfg, item, mode=eff_mode, scheduled_at=sched_iso, dry_run=False
+        )
     raise ValueError(f"[publish] Unsupported non-TikTok platform in queue: {platform!r}")
 
 
@@ -476,9 +527,10 @@ def publish_multi_platform(
     batch_sources: list[tuple[Path, str]] | None = None,
     tiktok_mode: str | None = None,
     tiktok_privacy: str | None = None,
+    buffer_mode: str | None = None,
     blocking: bool = False,
 ) -> dict[str, dict]:
-    """Publish, schedule, or dry-run rendered clips across any combination of TikTok, YouTube Shorts, and Instagram Reels."""
+    """Publish, schedule, or dry-run rendered clips across any combination of TikTok, YouTube Shorts, Instagram Reels, and Buffer."""
     ws = _resolve_root_ws(workspace)
     selected = parse_platforms(platforms)
     if not selected:
@@ -608,6 +660,7 @@ def publish_multi_platform(
                 f"\n[publish] [{plat.upper()} DRY-RUN] {len(pending_items)} clip(s), "
                 f"interval={tiktok.format_interval(eff_interval)}"
             )
+            dry_failed = 0
             for item, slot_ep in zip(pending_items, planned_slots):
                 when = datetime.fromtimestamp(slot_ep).strftime("%Y-%m-%d %H:%M:%S")
                 prev = format_platform_preview(plat, item, cfg)
@@ -616,6 +669,36 @@ def publish_multi_platform(
                     print(f"  - {item.mp4_path.name} @ {when} ({mode_tag})")
                     print(f"    Title: {prev['title']}")
                     print(f"    Tags:  {', '.join(prev['tags'][:8])}")
+                elif plat == "buffer":
+                    eff_buf_mode = (buffer_mode or prev["post_mode"] or "shareNow").strip()
+                    sched_iso = (
+                        datetime.fromtimestamp(max(slot_ep, now + 120.0), tz=timezone.utc).strftime(
+                            "%Y-%m-%dT%H:%M:%SZ"
+                        )
+                        if eff_buf_mode == "customScheduled"
+                        else None
+                    )
+                    b_st = buffer_pub.get_status(ws, cfg)
+                    if b_st["configured"] or selected == ["buffer"]:
+                        try:
+                            buffer_pub.publish_item(
+                                item,
+                                cfg,
+                                ws,
+                                mode=eff_buf_mode,
+                                scheduled_at=sched_iso,
+                                dry_run=True,
+                            )
+                        except Exception as exc:
+                            print(f"[buffer] [DRY-RUN] validation error: {exc}")
+                            dry_failed += 1
+                    else:
+                        print(
+                            f"  - {item.mp4_path.name} @ {when} "
+                            f"(mode={eff_buf_mode}, channel={prev['channel_id'] or 'not configured'})"
+                        )
+                        first_line = prev["caption"].splitlines()[0] if prev["caption"] else ""
+                        print(f"    Caption: {first_line[:90]}")
                 else:
                     print(
                         f"  - {item.mp4_path.name} @ {when} "
@@ -623,7 +706,61 @@ def publish_multi_platform(
                     )
                     first_line = prev["caption"].splitlines()[0] if prev["caption"] else ""
                     print(f"    Caption: {first_line[:90]}")
-            summary[plat] = {"status": "dry_run", "count": len(pending_items), "skipped": skipped, "failed": 0}
+            summary[plat] = {
+                "status": "failed" if dry_failed else "dry_run",
+                "count": len(pending_items) - dry_failed,
+                "skipped": skipped,
+                "failed": dry_failed,
+            }
+            continue
+
+        # Buffer native customScheduled mode: upload & schedule directly on Buffer servers
+        bcfg = buffer_pub.buffer_cfg(cfg)
+        eff_buf_mode = (buffer_mode or str(bcfg.get("post_mode") or "shareNow")).strip()
+        if plat == "buffer" and eff_buf_mode == "customScheduled":
+            ok_cnt = 0
+            fail_cnt = 0
+            for item, slot_ep in zip(pending_items, planned_slots):
+                target_ep = max(slot_ep, time.time() + 120.0)
+                due_iso = datetime.fromtimestamp(target_ep, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                entry = _build_entry("buffer", item, target_ep, status="uploading", post_mode="customScheduled")
+                try:
+                    post_id, final_st = buffer_pub.publish_single_video(
+                        ws, cfg, item, mode="customScheduled", scheduled_at=due_iso, dry_run=False
+                    )
+                    now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    entry["status"] = final_st
+                    entry["publish_id"] = post_id
+                    entry["published_at"] = now_iso
+                    entry["attempts"] = 1
+
+                    def _record_buf(qd: dict, ent=entry, s_sig=entry["signature"]) -> None:
+                        qd["history"].setdefault("buffer", {})[s_sig] = {
+                            "file": ent["file"],
+                            "publish_id": ent["publish_id"],
+                            "status": ent["status"],
+                            "published_at": ent["published_at"],
+                            "post_title": ent["post_title"],
+                        }
+                        qd["last_uploaded_epoch"]["buffer"] = round(time.time(), 2)
+                        qd["schedule"].append(ent)
+
+                    mutate_multi_queue(ws, _record_buf)
+                    ok_cnt += 1
+                except Exception as exc:
+                    err_msg = str(exc).strip() or exc.__class__.__name__
+                    entry["status"] = "failed"
+                    entry["last_error"] = err_msg[:300]
+                    entry["attempts"] = 1
+                    mutate_multi_queue(ws, lambda qd, ent=entry: qd["schedule"].append(ent))
+                    print(f"[publish] buffer FAILED {item.mp4_path.name}: {err_msg}")
+                    fail_cnt += 1
+            summary["buffer"] = {
+                "status": "ok" if not fail_cnt else ("partial" if ok_cnt else "failed"),
+                "count": ok_cnt,
+                "skipped": skipped,
+                "failed": fail_cnt,
+            }
             continue
 
         # YouTube native publishAt mode: upload directly with YouTube-side scheduling so machine can sleep/shut down
@@ -673,9 +810,10 @@ def publish_multi_platform(
             }
             continue
 
-        # Persistent queue path (Instagram Reels, or YouTube when use_native_schedule=False)
+        # Persistent queue path (Instagram Reels, Buffer shareNow/addToQueue, or YouTube when use_native_schedule=False)
+        entry_mode = eff_buf_mode if plat == "buffer" else ""
         new_entries = [
-            _build_entry(plat, item, slot_ep, status="pending")
+            _build_entry(plat, item, slot_ep, status="pending", post_mode=entry_mode)
             for item, slot_ep in zip(pending_items, planned_slots)
         ]
         mutate_multi_queue(ws, lambda qd, ents=new_entries: qd["schedule"].extend(ents))
@@ -754,6 +892,29 @@ def get_all_platform_statuses(
     except Exception as exc:
         statuses["instagram"] = {"connected": False, "label": "error", "detail": str(exc)[:120]}
 
+    # Buffer (Public TikTok / Multi-Channel)
+    try:
+        bst = buffer_pub.get_status(ws, cfg)
+        if bst["configured"]:
+            b_label = f"channel {bst['channel_id'][:14]}"
+        elif bst["has_api_key"]:
+            b_label = "API key saved (no channel)"
+        else:
+            b_label = "not configured"
+        statuses["buffer"] = {
+            "connected": bool(bst["configured"]),
+            "label": b_label,
+            "detail": f"mode={bst['post_mode']}, enabled={bst['enabled']}",
+            "has_api_key": bst["has_api_key"],
+            "api_key_hint": bst["api_key_hint"],
+            "enabled": bst["enabled"],
+            "organization_id": bst["organization_id"],
+            "channel_id": bst["channel_id"],
+            "post_mode": bst["post_mode"],
+        }
+    except Exception as exc:
+        statuses["buffer"] = {"connected": False, "label": "error", "detail": str(exc)[:120]}
+
     return statuses
 
 
@@ -767,9 +928,15 @@ def print_publish_status(
     sched = mq.get("schedule", [])
     yt_hist = len(mq.get("history", {}).get("youtube", {}))
     ig_hist = len(mq.get("history", {}).get("instagram", {}))
+    buf_hist = len(mq.get("history", {}).get("buffer", {}))
 
     print("[publish] Multi-Platform Status:")
-    for plat, title in (("tiktok", "TikTok"), ("youtube", "YouTube Shorts"), ("instagram", "Instagram Reels")):
+    for plat, title in (
+        ("tiktok", "TikTok"),
+        ("youtube", "YouTube Shorts"),
+        ("instagram", "Instagram Reels"),
+        ("buffer", "Buffer"),
+    ):
         info = st[plat]
         mark = "CONNECTED" if info["connected"] else "OFFLINE"
         print(f"  - {title:<16} [{mark:<9}] {info['label']} ({info['detail']})")
@@ -778,7 +945,7 @@ def print_publish_status(
     done = sum(1 for e in sched if e.get("status") in TERMINAL_PUBLISHED_STATUSES)
     fail = sum(1 for e in sched if e.get("status") == "failed")
     print(
-        f"[publish] YouTube/Instagram queue ({queue_path(ws).name}): "
+        f"[publish] Multi-platform queue ({queue_path(ws).name}): "
         f"{pend} pending, {done} published/scheduled, {fail} failed "
-        f"(history: yt={yt_hist}, ig={ig_hist})"
+        f"(history: yt={yt_hist}, ig={ig_hist}, buf={buf_hist})"
     )

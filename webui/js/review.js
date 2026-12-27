@@ -1,14 +1,14 @@
 // View 2: Review — Full Clip Review & Transcript Correction Studio (inline, zero popups).
 
-import { $, api, toast, formatClock, bindInlineConfirm, escapeHtml } from "./api.js";
+import { $, api, toast, formatClock, bindInlineConfirm, escapeHtml } from "./api.js?v=20261227";
 import {
   setSelectOptions,
   getSelectValue,
   initSwitches,
   getSwitch,
   getStepper,
-} from "./components.js";
-import { getPipelineFormPayload } from "./pipeline.js";
+} from "./components.js?v=20261227";
+import { getPipelineFormPayload } from "./pipeline.js?v=20261227";
 
 let targets = [];
 let activeTarget = null;

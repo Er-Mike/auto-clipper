@@ -9,7 +9,7 @@ import {
   hexToBgr,
   bindInlineConfirm,
   escapeHtml,
-} from "./api.js";
+} from "./api.js?v=20261227";
 import {
   setSelectOptions,
   getSelectValue,
@@ -20,8 +20,8 @@ import {
   setStepper,
   getColor,
   setColor,
-} from "./components.js";
-import { applyProfileDefaultsToForm } from "./pipeline.js";
+} from "./components.js?v=20261227";
+import { applyProfileDefaultsToForm } from "./pipeline.js?v=20261227";
 
 let profilesState = { active_slug: "", items: [], default_template: {} };
 let selectedSlug = null;

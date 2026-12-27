@@ -1,11 +1,11 @@
 // Auto-Clipper Studio Shell: 5-View Router, Theme Switcher, Top Utility Bar, Docked Console & Live SSE.
 
-import { $, api, toast, formatBytes, bindInlineConfirm } from "./api.js";
+import { $, api, toast, formatBytes, bindInlineConfirm } from "./api.js?v=20261227";
 import {
   initAllCustomControls,
   setSelectOptions,
   getSwitch,
-} from "./components.js";
+} from "./components.js?v=20261227";
 import {
   initPipelineView,
   hydratePipeline,
@@ -14,17 +14,17 @@ import {
   updatePipelineWorkspaceBadges,
   loadStageContent,
   switchPipelineStageTab,
-} from "./pipeline.js";
-import { initReviewView, refreshReviewView } from "./review.js";
-import { initClipsView, refreshClipsView, toggleClipsVideoPlayback } from "./clips.js";
-import { initPublishView, hydratePublishOptions, refreshPublishView } from "./publish.js";
+} from "./pipeline.js?v=20261227";
+import { initReviewView, refreshReviewView } from "./review.js?v=20261227";
+import { initClipsView, refreshClipsView, toggleClipsVideoPlayback } from "./clips.js?v=20261227";
+import { initPublishView, hydratePublishOptions, refreshPublishView } from "./publish.js?v=20261227";
 import {
   initSettingsView,
   hydrateSettings,
   switchSettingsSubtab,
   refreshStorageCache,
   requestProfilePreview,
-} from "./settings.js";
+} from "./settings.js?v=20261227";
 
 const VIEW_META = {
   pipeline: {
@@ -41,7 +41,7 @@ const VIEW_META = {
   },
   publish: {
     title: "Publish & Scheduler",
-    sub: "Manage TikTok, YouTube Shorts, Instagram Reels, and background queue",
+    sub: "Manage Buffer, TikTok, YouTube Shorts, Instagram Reels, and background queue",
   },
   settings: {
     title: "Studio Settings",
