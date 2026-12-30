@@ -283,6 +283,33 @@
                       </p>
                     </div>
 
+                    <div class="face-refs-box" id="pipe-face-refs-box">
+                      <div class="face-refs-head">
+                        <span class="field-label" id="pipe-face-refs-title">Reference Photos (Face ID)</span>
+                        <span class="pill-badge" id="pipe-face-refs-badge">Auto-match</span>
+                      </div>
+                      <div class="face-refs-form">
+                        <input
+                          type="text"
+                          id="pipe-face-ref-name"
+                          maxlength="64"
+                          placeholder="Person name (e.g. Tizio)"
+                        />
+                        <input
+                          type="file"
+                          id="pipe-face-ref-file"
+                          accept="image/jpeg,image/png,image/webp"
+                          hidden
+                        />
+                        <button type="button" class="btn btn-secondary btn-sm" id="pipe-face-ref-pick-btn">Choose photo</button>
+                        <button type="button" class="btn btn-primary btn-sm" id="pipe-face-ref-add-btn">Add Photo</button>
+                      </div>
+                      <div class="face-refs-list" id="pipe-face-refs-list"></div>
+                      <p class="helper-text" id="pipe-face-refs-hint">
+                        Mention a saved name in AI instructions (e.g. &ldquo;Tizio&#39;s face for 5s&rdquo;) or click a photo to filter clips for that person.
+                      </p>
+                    </div>
+
                     <div class="toggles-grid">
                       <div class="switch-row">
                         <button type="button" class="ui-switch" id="pipe-normalize" role="switch" aria-checked="true"></button>

@@ -15,12 +15,17 @@ import {
   bindActionMenu,
 } from "./components.js?v=20261227";
 import { updateUiState } from "./ui_state.js?v=20261227";
+import { t } from "./i18n.js?v=20261227";
 
 let selectedLayout = "smart_split";
 let activeStageTab = "split"; // split | safezone | recent
 let showingSourceGrid = false;
 let currentBrowsePath = null;
 let pickedFiles = new Set();
+let savedFaceRefs = [];
+let faceRefsLoaded = false;
+let selectedFaceRefs = new Set();
+let pendingFaceRefFile = null;
 
 const SINGLE_STEP_ITEMS = [
   { value: "download", label: "Download Source", hint: "Fetch VOD/file + extract 16 kHz audio" },
@@ -31,26 +36,9 @@ const SINGLE_STEP_ITEMS = [
   { value: "copy", label: "Regenerate Social Copy", hint: "Refresh titles, descriptions & hashtags" },
 ];
 
-const AI_INSTRUCTIONS_COPY = {
-  en: {
-    label: "AI Clip Instructions",
-    clear: "Clear",
-    minFaceLabel: "Min. face on camera (s)",
-    placeholder:
-      'e.g. "Clips must include moments where X happens" or "Face visible for at least 5 seconds"',
-    hintHtml:
-      'Semantic/event instructions (EN or IT) work in <span class="mono">llm</span> / <span class="mono">hybrid</span> / <span class="mono">ollama</span> / <span class="mono">manual</span> modes; face-duration rules are checked locally on video frames.',
-  },
-  it: {
-    label: "Istruzioni AI per le Clip",
-    clear: "Cancella",
-    minFaceLabel: "Min. volto in camera (s)",
-    placeholder:
-      'es. "La clip deve contenere momenti in cui succede X" oppure "Faccia visibile per almeno 5 secondi"',
-    hintHtml:
-      'Le istruzioni su eventi/contenuti (EN o IT) funzionano in modalità <span class="mono">llm</span> / <span class="mono">hybrid</span> / <span class="mono">ollama</span> / <span class="mono">manual</span>; la durata del volto è verificata in locale sui fotogrammi video.',
-  },
-};
+function currentPipeLang() {
+  return getSelectValue("pipe-lang") || document.documentElement.lang || "en";
+}
 
 function syncAiInstructionsClearBtn() {
   const input = $("pipe-ai-instructions");
@@ -59,19 +47,128 @@ function syncAiInstructionsClearBtn() {
   btn.hidden = !input.value.trim();
 }
 
+function syncFaceRefsBadge() {
+  const badge = $("pipe-face-refs-badge");
+  if (!badge) return;
+  const lang = currentPipeLang();
+  const n = selectedFaceRefs.size;
+  badge.textContent = n > 0 ? t("face_refs_badge_selected", lang, { count: n }) : t("face_refs_badge_auto", lang);
+  badge.classList.toggle("tone-amber", n > 0);
+}
+
+function renderFaceRefsList() {
+  const list = $("pipe-face-refs-list");
+  if (!list) return;
+  const lang = currentPipeLang();
+  // Prune any selected slug that was deleted once initial fetch has completed
+  if (faceRefsLoaded) {
+    const validSlugs = new Set(savedFaceRefs.map((it) => it.slug));
+    for (const s of Array.from(selectedFaceRefs)) {
+      if (!validSlugs.has(s)) selectedFaceRefs.delete(s);
+    }
+  }
+  syncFaceRefsBadge();
+
+  if (!savedFaceRefs.length) {
+    list.innerHTML = `<span class="face-refs-empty">${escapeHtml(t("face_refs_empty", lang))}</span>`;
+    return;
+  }
+
+  list.innerHTML = "";
+  for (const item of savedFaceRefs) {
+    const selected = selectedFaceRefs.has(item.slug);
+    const chip = document.createElement("div");
+    chip.className = `face-ref-chip${selected ? " is-selected" : ""}`;
+    chip.dataset.slug = item.slug;
+
+    const selBtn = document.createElement("button");
+    selBtn.type = "button";
+    selBtn.className = "face-ref-select";
+    selBtn.setAttribute("aria-pressed", String(selected));
+    selBtn.title = t("face_refs_toggle_title", lang, { name: item.name });
+    selBtn.innerHTML =
+      `<img class="face-ref-avatar" src="${escapeHtml(item.url)}?t=${encodeURIComponent(item.created_at || "")}" alt="" />` +
+      `<span>${escapeHtml(item.name)}</span>`;
+    selBtn.addEventListener("click", () => {
+      if (selectedFaceRefs.has(item.slug)) {
+        selectedFaceRefs.delete(item.slug);
+      } else {
+        selectedFaceRefs.add(item.slug);
+      }
+      renderFaceRefsList();
+      updateUiState({ face_refs: Array.from(selectedFaceRefs) });
+    });
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "face-ref-del";
+    delBtn.title = t("face_refs_delete_title", lang, { name: item.name });
+    delBtn.setAttribute("aria-label", t("face_refs_delete_title", lang, { name: item.name }));
+    delBtn.innerHTML = "&times;";
+    delBtn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      try {
+        await api(`/api/face-refs/${encodeURIComponent(item.slug)}`, { method: "DELETE" });
+        savedFaceRefs = savedFaceRefs.filter((r) => r.slug !== item.slug);
+        if (selectedFaceRefs.delete(item.slug)) {
+          updateUiState({ face_refs: Array.from(selectedFaceRefs) });
+        }
+        renderFaceRefsList();
+        toast(t("face_refs_toast_deleted", currentPipeLang(), { name: item.name }), "ok");
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+
+    chip.appendChild(selBtn);
+    chip.appendChild(delBtn);
+    list.appendChild(chip);
+  }
+}
+
+async function loadFaceRefs() {
+  try {
+    const res = await api("/api/face-refs");
+    savedFaceRefs = Array.isArray(res?.items) ? res.items : [];
+    faceRefsLoaded = true;
+  } catch {
+    savedFaceRefs = [];
+  }
+  renderFaceRefsList();
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error("Could not read selected image file."));
+    reader.readAsDataURL(file);
+  });
+}
+
 function syncAiInstructionsLocale() {
-  const lang = (getSelectValue("pipe-lang") || document.documentElement.lang || "en").toLowerCase();
-  const copy = lang.startsWith("it") ? AI_INSTRUCTIONS_COPY.it : AI_INSTRUCTIONS_COPY.en;
+  const lang = currentPipeLang();
   const label = $("pipe-ai-instructions-label");
   const input = $("pipe-ai-instructions");
   const hint = $("pipe-ai-instructions-hint");
   const clearBtn = $("pipe-ai-instructions-clear");
   const faceLabel = $("pipe-min-face-label");
-  if (label) label.textContent = copy.label;
-  if (input) input.placeholder = copy.placeholder;
-  if (hint) hint.innerHTML = copy.hintHtml;
-  if (clearBtn) clearBtn.textContent = copy.clear;
-  if (faceLabel) faceLabel.textContent = copy.minFaceLabel;
+  const refsTitle = $("pipe-face-refs-title");
+  const refName = $("pipe-face-ref-name");
+  const refPick = $("pipe-face-ref-pick-btn");
+  const refAdd = $("pipe-face-ref-add-btn");
+  const refHint = $("pipe-face-refs-hint");
+  if (label) label.textContent = t("ai_instructions_label", lang);
+  if (input) input.placeholder = t("ai_instructions_placeholder", lang);
+  if (hint) hint.innerHTML = t("ai_instructions_hint_html", lang);
+  if (clearBtn) clearBtn.textContent = t("ai_instructions_clear", lang);
+  if (faceLabel) faceLabel.textContent = t("min_face_label", lang);
+  if (refsTitle) refsTitle.textContent = t("face_refs_title", lang);
+  if (refName) refName.placeholder = t("face_refs_name_placeholder", lang);
+  if (refPick && !pendingFaceRefFile) refPick.textContent = t("face_refs_choose_photo", lang);
+  if (refAdd && !refAdd.disabled) refAdd.textContent = t("face_refs_add_btn", lang);
+  if (refHint) refHint.textContent = t("face_refs_hint", lang);
+  renderFaceRefsList();
 }
 
 export function getSelectedPlatformsFromPipeline() {
@@ -99,6 +196,7 @@ export function getPipelineFormPayload(overrides = {}) {
     min_score: Number(getSlider("pipe-min-score") || 6.0),
     ai_instructions: ($("pipe-ai-instructions")?.value || "").trim(),
     min_face_seconds: Math.max(0, Number(getStepper("pipe-min-face-seconds") || 0)),
+    face_refs: Array.from(selectedFaceRefs),
     layout: selectedLayout || "smart_split",
     split_preset: getSelectValue("pipe-split-preset") || "cam_bottom_left",
     profile: getSelectValue("top-profile-select") || "",
@@ -146,6 +244,7 @@ export function collectPipelineUiState() {
     advanced_open: !$("pipe-adv-body").hidden,
     ai_instructions: ($("pipe-ai-instructions")?.value || "").trim(),
     min_face_seconds: Math.max(0, Number(getStepper("pipe-min-face-seconds") || 0)),
+    face_refs: Array.from(selectedFaceRefs),
     pipeline_stage_tab: activeStageTab || "split",
   };
 }
@@ -186,6 +285,7 @@ export function hydratePipeline(boot, { skipStageLoad = false } = {}) {
   renderPipelinePlatformDots(platforms);
   updatePipelineWorkspaceBadges(workspace);
   updateQueueCounter();
+  void loadFaceRefs();
 
   if (profiles.active_slug) {
     const active = (profiles.items || []).find((p) => p.slug === profiles.active_slug);
@@ -270,6 +370,9 @@ export function hydratePipelineUiState(uiState = {}) {
   if (typeof uiState.min_face_seconds === "number" && Number.isFinite(uiState.min_face_seconds)) {
     setStepper("pipe-min-face-seconds", Math.max(0, Math.min(60, uiState.min_face_seconds)), true);
   }
+  if (Array.isArray(uiState.face_refs)) {
+    selectedFaceRefs = new Set(uiState.face_refs.filter((s) => typeof s === "string" && s.trim()));
+  }
   if (typeof uiState.pipeline_stage_tab === "string") {
     setStageTabVisual(uiState.pipeline_stage_tab);
   }
@@ -286,6 +389,7 @@ export function hydratePipelineUiState(uiState = {}) {
 }
 
 export function resetPipelineUiControls(boot) {
+  selectedFaceRefs.clear();
   hydratePipeline(boot, { skipStageLoad: true });
   setAdvancedAccordionOpen(false);
   setStageTabVisual("split");
@@ -671,6 +775,73 @@ export function initPipelineView(ctx) {
   $("pipe-min-face-seconds")?.addEventListener("change", (e) => {
     const val = Math.max(0, Math.min(60, Number(e.detail.value) || 0));
     updateUiState({ min_face_seconds: val });
+  });
+
+  // Reference Photos (Face ID) upload controls
+  $("pipe-face-ref-pick-btn")?.addEventListener("click", () => {
+    $("pipe-face-ref-file")?.click();
+  });
+  $("pipe-face-ref-file")?.addEventListener("change", (e) => {
+    const file = e.target.files?.[0] || null;
+    pendingFaceRefFile = file;
+    const pickBtn = $("pipe-face-ref-pick-btn");
+    if (pickBtn) {
+      pickBtn.textContent = file ? file.name : t("face_refs_choose_photo", currentPipeLang());
+    }
+  });
+  $("pipe-face-ref-add-btn")?.addEventListener("click", async () => {
+    const lang = currentPipeLang();
+    const nameInput = $("pipe-face-ref-name");
+    const fileInput = $("pipe-face-ref-file");
+    const pickBtn = $("pipe-face-ref-pick-btn");
+    const addBtn = $("pipe-face-ref-add-btn");
+    const name = (nameInput?.value || "").trim();
+    if (!name) {
+      toast(t("face_refs_err_name", lang), "err");
+      nameInput?.focus();
+      return;
+    }
+    if (!pendingFaceRefFile) {
+      toast(t("face_refs_err_file", lang), "err");
+      return;
+    }
+    if (pendingFaceRefFile.size > 10 * 1024 * 1024) {
+      toast(t("face_refs_err_size", lang), "err");
+      return;
+    }
+    if (addBtn) {
+      addBtn.disabled = true;
+      addBtn.textContent = t("face_refs_adding_btn", lang);
+    }
+    try {
+      const dataUrl = await readFileAsDataUrl(pendingFaceRefFile);
+      const res = await api("/api/face-refs", {
+        method: "POST",
+        body: {
+          name,
+          filename: pendingFaceRefFile.name,
+          image_base64: dataUrl,
+        },
+      });
+      if (res?.item) {
+        savedFaceRefs.push(res.item);
+        renderFaceRefsList();
+      } else {
+        await loadFaceRefs();
+      }
+      if (nameInput) nameInput.value = "";
+      if (fileInput) fileInput.value = "";
+      pendingFaceRefFile = null;
+      if (pickBtn) pickBtn.textContent = t("face_refs_choose_photo", currentPipeLang());
+      toast(t("face_refs_toast_added", currentPipeLang(), { name: res?.item?.name || name }), "ok");
+    } catch (err) {
+      toast(err.message, "err");
+    } finally {
+      if (addBtn) {
+        addBtn.disabled = false;
+        addBtn.textContent = t("face_refs_add_btn", currentPipeLang());
+      }
+    }
   });
 
   // Surgical Whisper model persistence (workspace/config.local.json + ui_state.json)

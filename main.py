@@ -129,6 +129,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-face-seconds", type=float, default=None,
                    help="Minimum seconds a face must be visible in each clip "
                         "(0 = disabled; also auto-parsed from --ai-instructions)")
+    p.add_argument("--face-ref", type=str, default=None,
+                   help="Optional comma-separated reference face name(s) or image path(s) "
+                        "for identity-specific face-duration filtering")
     p.add_argument("--layout", choices=LAYOUTS, default="smart_face", action=_TrackExplicitAction,
                    help="Reframing layout (smart_split = scene-aware split-screen for streams / reaction videos)")
     p.add_argument("--step", choices=(*STEPS, "cover", "copy", "publish", "all"), default="all",
@@ -490,6 +493,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             else (cfg.get("clips", {}).get("min_face_seconds", 0.0) or 0.0)
         ),
     )
+    face_refs = [s.strip() for s in args.face_ref.split(",") if s.strip()] if args.face_ref else []
 
     if args.tiktok_disconnect:
         if not tiktok.disconnect_account(root_workspace, cfg):
@@ -723,6 +727,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             min_score=min_score,
             ai_instructions=ai_instructions,
             min_face_seconds=min_face_seconds,
+            face_refs=face_refs,
             want_publish=want_publish,
             publish_interval=publish_interval,
             download_kwargs=download_kwargs,
@@ -760,6 +765,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             min_score=min_score,
             ai_instructions=ai_instructions,
             min_face_seconds=min_face_seconds,
+            face_refs=face_refs,
         )
         if clips is None:  # manual mode, still waiting for the pasted JSON
             if "render" in steps:
@@ -784,6 +790,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 or args.min_score is not None
                 or args.ai_instructions is not None
                 or args.min_face_seconds is not None
+                or args.face_ref is not None
             )
             and not only
             and clip_finder.clips_need_refresh(
@@ -795,6 +802,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 min_score=min_score,
                 ai_instructions=ai_instructions,
                 min_face_seconds=min_face_seconds,
+                face_refs=face_refs,
             )
         ):
             refreshed = clip_finder.find_clips(
@@ -808,6 +816,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 min_score=min_score,
                 ai_instructions=ai_instructions,
                 min_face_seconds=min_face_seconds,
+                face_refs=face_refs,
             )
             if refreshed is not None and len(refreshed) == 0:
                 print(
@@ -1040,6 +1049,7 @@ def _run_batch(
     download_kwargs: dict | None = None,
     ai_instructions: str = "",
     min_face_seconds: float = 0.0,
+    face_refs: list[str] | None = None,
 ) -> int:
     """Process 2+ videos in isolated workspace/batch/<key>/ folders with collision-free output stems."""
     total = len(urls)
@@ -1090,6 +1100,7 @@ def _run_batch(
                         min_score=min_score,
                         ai_instructions=ai_instructions,
                         min_face_seconds=min_face_seconds,
+                        face_refs=face_refs,
                     )
                     if clips is None:
                         note = f"waiting for manual clips.json in {video_ws}"
@@ -1113,6 +1124,7 @@ def _run_batch(
                             or args.min_score is not None
                             or args.ai_instructions is not None
                             or args.min_face_seconds is not None
+                            or args.face_ref is not None
                         )
                         and not only
                         and clip_finder.clips_need_refresh(
@@ -1124,6 +1136,7 @@ def _run_batch(
                             min_score=min_score,
                             ai_instructions=ai_instructions,
                             min_face_seconds=min_face_seconds,
+                            face_refs=face_refs,
                         )
                     ):
                         refreshed = clip_finder.find_clips(
@@ -1137,6 +1150,7 @@ def _run_batch(
                             min_score=min_score,
                             ai_instructions=ai_instructions,
                             min_face_seconds=min_face_seconds,
+                            face_refs=face_refs,
                         )
                         if refreshed is not None and len(refreshed) == 0:
                             note = f"0 clips met min_score={min_score:.1f}"

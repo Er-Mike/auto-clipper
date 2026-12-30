@@ -221,6 +221,7 @@ const ctx = {
         const preservedUi = {
           advanced_open: currentUi.advanced_open,
           ai_instructions: currentUi.ai_instructions,
+          face_refs: currentUi.face_refs,
           pipeline_stage_tab: currentUi.pipeline_stage_tab,
           pause_for_review: currentUi.pause_for_review,
           platforms: currentUi.platforms,

@@ -420,6 +420,8 @@ def _enforce_face_duration(
     cfg: dict,
     count_mode: str = "auto",
     *,
+    target_refs: list | None = None,
+    workspace: Path | None = None,
     max_clips: int | None = None,
     bounds_fn: Callable[[dict, dict], tuple[float, float]] | None = None,
     details: list[str] | None = None,
@@ -429,12 +431,13 @@ def _enforce_face_duration(
     if threshold <= 0.0 or not clips:
         return clips, details
 
+    refs_list = list(target_refs) if target_refs else []
+    target_names = ", ".join(dict.fromkeys(r.name for r in refs_list)) if refs_list else ""
+    label = f"face='{target_names}' >= {threshold:.1f}s" if target_names else f"face >= {threshold:.1f}s"
+
     source = Path(source_mp4)
     if not source.exists():
-        print(
-            f"[find] visual constraint (face >= {threshold:.1f}s): "
-            f"skipped because {source.name} was not found"
-        )
+        print(f"[find] visual constraint ({label}): skipped because {source.name} was not found")
         return clips, details
 
     if bounds_fn is None:
@@ -442,22 +445,44 @@ def _enforce_face_duration(
         bounds_fn = clip_finder.clip_bounds
 
     intervals = [bounds_fn(c, cfg) for c in clips]
-    try:
-        durations = measure_face_visible_seconds(
-            source,
-            intervals,
-            cfg,
-            sample_fps=sample_fps,
-            min_target_seconds=threshold,
-            early_exit_on_pass=True,
-            early_exit_on_impossible=(count_mode == "auto"),
-        )
-    except (ImportError, RuntimeError, OSError) as exc:
-        print(
-            f"[find] warning: visual constraint (face >= {threshold:.1f}s) "
-            f"skipped ({exc})"
-        )
-        return clips, details
+    durations: list[float] | None = None
+
+    if refs_list:
+        import face_identity
+        try:
+            durations = face_identity.measure_target_face_seconds(
+                source,
+                intervals,
+                refs_list,
+                workspace if workspace is not None else source.parent,
+                cfg,
+                sample_fps=sample_fps,
+                min_target_seconds=threshold,
+                early_exit_on_pass=True,
+                early_exit_on_impossible=(count_mode == "auto"),
+            )
+        except (ImportError, RuntimeError, OSError) as exc:
+            print(
+                f"[face-id] warning: identity verification failed ({exc}); "
+                "falling back to generic face detection"
+            )
+            label = f"face >= {threshold:.1f}s"
+            durations = None
+
+    if durations is None:
+        try:
+            durations = measure_face_visible_seconds(
+                source,
+                intervals,
+                cfg,
+                sample_fps=sample_fps,
+                min_target_seconds=threshold,
+                early_exit_on_pass=True,
+                early_exit_on_impossible=(count_mode == "auto"),
+            )
+        except (ImportError, RuntimeError, OSError) as exc:
+            print(f"[find] warning: visual constraint ({label}) skipped ({exc})")
+            return clips, details
 
     passed_idx: list[int] = []
     failed_idx: list[int] = []
@@ -471,10 +496,7 @@ def _enforce_face_duration(
     kept_count = len(passed_idx)
 
     if count_mode != "fixed" or (max_clips is not None and kept_count >= max_clips):
-        print(
-            f"[find] visual constraint (face >= {threshold:.1f}s): "
-            f"kept {kept_count}/{total} clip(s)"
-        )
+        print(f"[find] visual constraint ({label}): kept {kept_count}/{total} clip(s)")
         out_clips = [clips[i] for i in passed_idx]
         out_details = [details[i] for i in passed_idx] if details and len(details) == total else None
         return out_clips, out_details
@@ -508,10 +530,7 @@ def _enforce_face_duration(
         if backfill_idx
         else ""
     )
-    print(
-        f"[find] visual constraint (face >= {threshold:.1f}s): "
-        f"kept {kept_count}/{total} clip(s){suffix}"
-    )
+    print(f"[find] visual constraint ({label}): kept {kept_count}/{total} clip(s){suffix}")
     return out_clips, out_details
 
 
@@ -522,6 +541,8 @@ def filter_clips_by_face_duration(
     cfg: dict,
     count_mode: str = "auto",
     *,
+    target_refs: list | None = None,
+    workspace: Path | None = None,
     max_clips: int | None = None,
     bounds_fn: Callable[[dict, dict], tuple[float, float]] | None = None,
     sample_fps: float = 2.0,
@@ -533,6 +554,8 @@ def filter_clips_by_face_duration(
         min_face_seconds,
         cfg,
         count_mode=count_mode,
+        target_refs=target_refs,
+        workspace=workspace,
         max_clips=max_clips,
         bounds_fn=bounds_fn,
         sample_fps=sample_fps,
@@ -547,22 +570,24 @@ def apply_visual_constraints(
     ai_instructions: str | None,
     *,
     min_face_seconds: float = 0.0,
+    target_refs: list | None = None,
     count_mode: str = "auto",
     max_clips: int | None = None,
     bounds_fn: Callable[[dict, dict], tuple[float, float]] | None = None,
     details: list[str] | None = None,
     sample_fps: float = 2.0,
 ) -> tuple[list[dict], list[str] | None]:
-    """Enforce visual face-duration constraints from explicit min_face_seconds and/or ai_instructions."""
+    """Enforce visual face-duration constraints from explicit min_face_seconds, target_refs, and/or ai_instructions."""
     constraint = parse_face_duration_constraint(ai_instructions)
     threshold = effective_min_face_seconds(min_face_seconds, ai_instructions)
     if threshold <= 0.0 or not clips:
         return clips, details
 
-    if constraint is not None and constraint.identity_requested:
+    if not target_refs and constraint is not None and constraint.identity_requested:
         print(
-            "[find] note: facial identity recognition is not performed; "
-            f"verifying generic face presence (>= {threshold:.1f}s) instead"
+            "[find] note: no saved reference photo matched for the named person; "
+            f"verifying generic face presence (>= {threshold:.1f}s) instead "
+            "(add a Reference Photo in Advanced & Audio or pass --face-ref)"
         )
 
     return _enforce_face_duration(
@@ -571,6 +596,8 @@ def apply_visual_constraints(
         threshold,
         cfg,
         count_mode=count_mode,
+        target_refs=target_refs,
+        workspace=workspace,
         max_clips=max_clips,
         bounds_fn=bounds_fn,
         details=details,

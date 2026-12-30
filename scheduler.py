@@ -54,6 +54,8 @@ PROTECTED_FILENAMES = frozenset(
         "creator_profiles.json",
         "config.local.json",
         "ui_state.json",
+        "face_refs",
+        "models",
         TICK_LOCK_FILENAME,
         SCHEDULER_LOG_FILENAME,
     }

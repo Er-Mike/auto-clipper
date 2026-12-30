@@ -6,8 +6,11 @@ contracts, CLI behavior, config.json secrets, or protected workspace/ state.
 from __future__ import annotations
 
 import asyncio
+import base64
 import codecs
 import copy
+from email import policy as email_policy
+from email.parser import BytesParser
 import io
 import json
 import os
@@ -21,7 +24,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from fastapi import Body, FastAPI, HTTPException, Query
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -31,6 +34,7 @@ import clip_constraints
 import clip_finder
 import config_store
 import downloader
+import face_identity
 import instagram_pub
 import llm_client
 import oauth_secrets
@@ -275,6 +279,16 @@ def _sanitize_ui_state(raw: Any) -> dict[str, Any]:
         clamped_face = max(0.0, min(60.0, float(min_face_seconds)))
         out["min_face_seconds"] = round(clamped_face * 2.0) / 2.0
 
+    face_refs = raw.get("face_refs")
+    if isinstance(face_refs, list):
+        cleaned_refs: list[str] = []
+        for item in face_refs[:20]:
+            if isinstance(item, str):
+                slug = item.strip()
+                if slug and _UI_STATE_SLUG_RE.fullmatch(slug) and slug not in cleaned_refs:
+                    cleaned_refs.append(slug)
+        out["face_refs"] = cleaned_refs
+
     return out
 
 
@@ -355,6 +369,8 @@ def _protected_workspace_paths(workspace: Path) -> set[Path]:
         profiles.profiles_path(workspace).resolve(),
         (workspace / config_store.LOCAL_CONFIG_FILENAME).resolve(),
         (workspace / UI_STATE_FILENAME).resolve(),
+        (workspace / face_identity.FACE_REFS_DIRNAME).resolve(),
+        (workspace / face_identity.MODELS_DIRNAME).resolve(),
         (workspace / scheduler.TICK_LOCK_FILENAME).resolve(),
         (workspace / scheduler.SCHEDULER_LOG_FILENAME).resolve(),
     }
@@ -899,6 +915,7 @@ class RunPipelineRequest(BaseModel):
     min_score: float = 6.0
     ai_instructions: str = ""
     min_face_seconds: float = 0.0
+    face_refs: list[str] = Field(default_factory=list)
     layout: str = "smart_split"
     split_preset: str = "cam_bottom_left"
     profile: str = ""
@@ -1390,6 +1407,9 @@ def _build_main_command(req: RunPipelineRequest) -> tuple[list[str], bool, bool]
     if req.min_face_seconds and float(req.min_face_seconds) > 0.0:
         face_s = round(max(0.0, float(req.min_face_seconds)), 2)
         cmd.extend(["--min-face-seconds", f"{face_s:.1f}"])
+    face_refs = face_identity.parse_face_ref_tokens(req.face_refs)
+    if face_refs:
+        cmd.extend(["--face-ref", ",".join(face_refs)])
     cmd.extend(["--layout", req.layout or "smart_split"])
     cmd.extend(["--split-preset", req.split_preset or "cam_bottom_left"])
 
@@ -2414,6 +2434,7 @@ def api_config_pipeline(req: PipelineConfigRequest) -> dict[str, Any]:
             "end_pad_seconds",
             "ai_instructions",
             "min_face_seconds",
+            "face_match_threshold",
         ),
         "audio": ("normalize", "target_lufs", "true_peak_db", "lra", "two_pass_loudnorm", "highpass_hz", "cut_silences", "silence_threshold_db", "min_silence_seconds"),
         "cover": ("enabled", "attach_to_mp4", "jpeg_quality", "font", "max_words", "max_lines", "uppercase", "censor_profanity", "show_mood_badge"),
@@ -2440,6 +2461,8 @@ def api_config_pipeline(req: PipelineConfigRequest) -> dict[str, Any]:
                         val = clip_constraints.clean_instructions(val)
                     elif sec == "clips" and k == "min_face_seconds":
                         val = round(max(0.0, float(val or 0.0)), 2)
+                    elif sec == "clips" and k == "face_match_threshold":
+                        val = round(min(0.95, max(0.1, float(val or face_identity.DEFAULT_MATCH_THRESHOLD))), 3)
                     sec_patch[k] = val
             if sec_patch:
                 patch[sec] = sec_patch
@@ -2601,6 +2624,118 @@ def api_workspace_batch_cache_clean() -> dict[str, Any]:
     out = _output_dir(cfg)
     cleaned_count, freed_bytes, errors = scheduler.clean_batch_media_caches(ws, cfg, output=out, manual=True)
     return {"ok": not errors, "cleaned": cleaned_count, "freed_bytes": freed_bytes, "errors": errors}
+
+
+# ---------------------------------------------------------------------------
+# Reference Photos (Local Face Identity Recognition)
+# ---------------------------------------------------------------------------
+def _face_ref_public(item: dict[str, str]) -> dict[str, str]:
+    slug = item["slug"]
+    return {
+        "slug": slug,
+        "name": item["name"],
+        "filename": item["filename"],
+        "created_at": item.get("created_at", ""),
+        "url": f"/api/face-refs/{slug}/image",
+    }
+
+
+def _parse_face_ref_upload(content_type: str, raw_body: bytes) -> tuple[str, bytes, str]:
+    ctype = (content_type or "").lower()
+    if ctype.startswith("multipart/form-data"):
+        header_block = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1", errors="ignore")
+        msg = BytesParser(policy=email_policy.default).parsebytes(header_block + raw_body)
+        name = ""
+        image_bytes = b""
+        ext = ""
+        for part in msg.iter_parts():
+            disp_name = str(part.get_param("name", header="content-disposition") or "").strip().lower()
+            filename = part.get_filename()
+            if filename or disp_name in ("file", "image", "photo"):
+                payload = part.get_payload(decode=True)
+                if payload:
+                    image_bytes = payload
+                    ext = Path(str(filename or "")).suffix.lower()
+            elif disp_name == "name":
+                content = part.get_content()
+                name = str(content or "").strip()
+        return name, image_bytes, ext
+
+    try:
+        data = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Expected JSON or multipart/form-data payload.") from exc
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Invalid upload payload.")
+
+    name = str(data.get("name") or "").strip()
+    raw_b64 = str(data.get("image_base64") or data.get("data_url") or data.get("image") or "").strip()
+    filename = str(data.get("filename") or "").strip()
+    ext = Path(filename).suffix.lower() if filename else ""
+
+    if raw_b64.startswith("data:"):
+        header, _, b64_part = raw_b64.partition(",")
+        if not ext:
+            mime = header.split(";")[0].lower()
+            if "png" in mime:
+                ext = ".png"
+            elif "webp" in mime:
+                ext = ".webp"
+            elif "jpeg" in mime or "jpg" in mime:
+                ext = ".jpg"
+        raw_b64 = b64_part
+
+    if not raw_b64:
+        raise HTTPException(status_code=400, detail="Missing image data.")
+    try:
+        image_bytes = base64.b64decode(raw_b64, validate=False)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid base64 image data.") from exc
+    return name, image_bytes, ext
+
+
+@app.get("/api/face-refs")
+def api_list_face_refs() -> dict[str, Any]:
+    ws = _workspace_dir()
+    items = [_face_ref_public(it) for it in face_identity.list_face_refs(ws)]
+    return {"items": items}
+
+
+@app.get("/api/face-refs/{slug}/image")
+def api_get_face_ref_image(slug: str) -> Response:
+    ws = _workspace_dir()
+    img_path = face_identity.get_face_ref_path(ws, slug)
+    if img_path is None:
+        raise HTTPException(status_code=404, detail="Reference photo not found.")
+    ext = img_path.suffix.lower()
+    media_type = {".png": "image/png", ".webp": "image/webp"}.get(ext, "image/jpeg")
+    return FileResponse(img_path, media_type=media_type, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/face-refs")
+async def api_create_face_ref(request: Request) -> dict[str, Any]:
+    raw_body = await request.body()
+    # Base64 JSON expands binary size by ~33%; keep generous envelope above 10 MB binary limit
+    if len(raw_body) > int(face_identity.MAX_REF_IMAGE_BYTES * 1.45):
+        raise HTTPException(status_code=413, detail="Reference photo exceeds the 10 MB size limit.")
+    name, image_bytes, ext = _parse_face_ref_upload(request.headers.get("content-type", ""), raw_body)
+    ws = _workspace_dir()
+    try:
+        entry = face_identity.save_face_ref(ws, name, image_bytes, ext, validate_face=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return {"ok": True, "item": _face_ref_public(entry)}
+
+
+@app.delete("/api/face-refs/{slug}")
+def api_delete_face_ref(slug: str) -> dict[str, Any]:
+    ws = _workspace_dir()
+    deleted = face_identity.delete_face_ref(ws, slug)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Reference photo not found.")
+    return {"ok": True, "deleted": slug}
 
 
 class _NoCacheStaticFiles(StaticFiles):
