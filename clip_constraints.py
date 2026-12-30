@@ -9,7 +9,7 @@ from typing import Callable
 
 MAX_INSTRUCTION_CHARS = 2000
 
-_FACE_TERMS = r"face\s*cam|facecam|webcam|faces?|faccia|volt[oi]|viso"
+_FACE_TERMS = r"face\s*cam|facecam|webcam|on\s+camera|in\s+camera|faces?|faccia|volt[oi]|viso|cam"
 _DURATION_UNITS = r"seconds?|second[oi]|secs?|s|minutes?|minut[oi]|mins?"
 _DURATION_NUM = r"\d+(?:[.,]\d+)?"
 
@@ -28,7 +28,9 @@ _DUR_BEFORE_FACE_RE = re.compile(
 )
 
 _DUR_TO_FACE_CONNECTOR_RE = re.compile(
-    r"(?:\b(?:of|with|for|where|showing|featuring|di|con|in\s+cui|dove|del|della|dello|dell')\b|^\s*[:\-–—]?\s*$)",
+    r"(?:\b(?:of|with|for|where|showing|featuring|in|on|di|con|in\s+cui|dove|del|della|dello|dell')\b"
+    r"|^\s*(?:[:\-–—]\s*)?(?:(?:the|a|an|his|her|their|my|our|your|la|il|lo|l'|un|una|gli|le|su[ao])\s+)?"
+    r"(?:[A-Za-zÀ-ÖØ-öø-ÿ]+(?:'s|’s)\s+)?$)",
     re.IGNORECASE,
 )
 
@@ -82,7 +84,7 @@ _KEYWORD_STOPWORDS = frozenset({
     "present", "presence", "appear", "appears", "appearing", "least", "minimum", "min", "max",
     "second", "seconds", "sec", "secs", "minute", "minutes", "mins", "pick", "select", "find",
     "choose", "keep", "prefer", "focus", "make", "sure", "really", "good", "best", "strong",
-    "streamer", "creator", "host", "speaker", "face", "faces", "webcam", "facecam", "camera",
+    "streamer", "creator", "host", "speaker", "face", "faces", "webcam", "facecam", "camera", "cam",
     "screen", "frame", "audio", "voice", "rule", "rules", "instruction", "instructions",
     # Italian stopwords + clip-instruction boilerplate
     "che", "con", "per", "una", "uno", "gli", "del", "dello", "della", "dei", "degli", "delle",
@@ -96,7 +98,7 @@ _KEYWORD_STOPWORDS = frozenset({
     "minuti", "momento", "momenti", "parte", "parti", "scena", "scene", "contenere", "contiene",
     "contenga", "includere", "include", "includa", "succede", "succeda", "accade", "avviene",
     "mostra", "mostrare", "mostri", "visibile", "visibili", "inquadrato", "inquadrata", "veda",
-    "faccia", "volto", "volti", "viso", "scegli", "seleziona", "trova", "preferisci", "evita",
+    "vedere", "vedersi", "faccia", "volto", "volti", "viso", "scegli", "seleziona", "trova", "preferisci", "evita",
 })
 
 
@@ -148,8 +150,10 @@ def format_prompt_instructions(ai_instructions: str | None, *, count_mode: str =
         )
     return (
         "\nUSER CUSTOM INSTRUCTIONS (HIGHEST PRIORITY)\n"
-        "The user provided explicit rules for selecting clips. Prioritize these instructions above the "
-        "general viral heuristics below (while still obeying duration, non-overlap, and exact timestamp rules):\n"
+        "The user provided explicit rules for selecting clips. Note that these instructions may be written "
+        "in Italian or English (even if the transcript is in another language) — understand and follow them "
+        "strictly with higher priority than the general viral heuristics below (while still obeying duration, "
+        "non-overlap, and exact timestamp rules):\n"
         f'"""\n{cleaned}\n"""\n'
         "- Strictly prioritize moments that satisfy the user's instructions (specific events, topics, "
         "reactions, exclusions, or pacing).\n"
@@ -174,7 +178,8 @@ def format_hybrid_instructions(ai_instructions: str | None, *, count_mode: str =
     )
     return (
         "\nUSER CUSTOM INSTRUCTIONS (HIGHEST PRIORITY)\n"
-        "The user provided explicit rules for clip selection:\n"
+        "The user provided explicit rules for clip selection (which may be written in Italian or English, "
+        "even if the transcript is in another language — understand and follow them strictly):\n"
         f'"""\n{cleaned}\n"""\n'
         "- Tailor title, hook, cover, post_title, description, and hashtags to spotlight how this clip fits "
         "the user's instructions when relevant.\n"
@@ -247,6 +252,25 @@ def parse_face_duration_constraint(ai_instructions: str | None) -> FaceConstrain
                 best = candidate
 
     return best
+
+
+def parse_min_face_seconds(text: str | None) -> float:
+    """Parse minimum face-visible seconds from EN/IT instructions (returns 0.0 if none found)."""
+    parsed = parse_face_duration_constraint(text)
+    return float(parsed.min_seconds) if parsed is not None else 0.0
+
+
+def effective_min_face_seconds(
+    explicit_min_face_seconds: float | int | None,
+    ai_instructions: str | None = "",
+) -> float:
+    """Return max(explicit_min_face_seconds, parse_min_face_seconds(ai_instructions))."""
+    try:
+        explicit = max(0.0, float(explicit_min_face_seconds or 0.0))
+    except (TypeError, ValueError):
+        explicit = 0.0
+    parsed = parse_min_face_seconds(ai_instructions)
+    return round(max(explicit, parsed), 2)
 
 
 def extract_instruction_keywords(ai_instructions: str | None, *, limit: int = 12) -> list[str]:
@@ -389,36 +413,33 @@ def measure_face_visible_seconds(
     return results
 
 
-def apply_visual_constraints(
+def _enforce_face_duration(
     clips: list[dict],
-    workspace: Path,
+    source_mp4: Path,
+    min_face_seconds: float,
     cfg: dict,
-    ai_instructions: str | None,
-    *,
     count_mode: str = "auto",
+    *,
     max_clips: int | None = None,
-    bounds_fn: Callable[[dict, dict], tuple[float, float]],
+    bounds_fn: Callable[[dict, dict], tuple[float, float]] | None = None,
     details: list[str] | None = None,
     sample_fps: float = 2.0,
 ) -> tuple[list[dict], list[str] | None]:
-    """Enforce visual face-duration constraints from ai_instructions on candidate clips."""
-    constraint = parse_face_duration_constraint(ai_instructions)
-    if constraint is None or not clips:
+    threshold = round(max(0.0, float(min_face_seconds or 0.0)), 2)
+    if threshold <= 0.0 or not clips:
         return clips, details
 
-    if constraint.identity_requested:
-        print(
-            "[find] note: facial identity recognition is not performed; "
-            f"verifying generic face presence (>= {constraint.min_seconds:.1f}s) instead"
-        )
-
-    source = workspace / "source.mp4"
+    source = Path(source_mp4)
     if not source.exists():
         print(
-            f"[find] visual constraint (face >= {constraint.min_seconds:.1f}s): "
+            f"[find] visual constraint (face >= {threshold:.1f}s): "
             f"skipped because {source.name} was not found"
         )
         return clips, details
+
+    if bounds_fn is None:
+        import clip_finder
+        bounds_fn = clip_finder.clip_bounds
 
     intervals = [bounds_fn(c, cfg) for c in clips]
     try:
@@ -427,13 +448,13 @@ def apply_visual_constraints(
             intervals,
             cfg,
             sample_fps=sample_fps,
-            min_target_seconds=constraint.min_seconds,
+            min_target_seconds=threshold,
             early_exit_on_pass=True,
             early_exit_on_impossible=(count_mode == "auto"),
         )
     except (ImportError, RuntimeError, OSError) as exc:
         print(
-            f"[find] warning: visual constraint (face >= {constraint.min_seconds:.1f}s) "
+            f"[find] warning: visual constraint (face >= {threshold:.1f}s) "
             f"skipped ({exc})"
         )
         return clips, details
@@ -441,7 +462,7 @@ def apply_visual_constraints(
     passed_idx: list[int] = []
     failed_idx: list[int] = []
     for idx, secs in enumerate(durations):
-        if secs >= constraint.min_seconds - 1e-6:
+        if secs >= threshold - 1e-6:
             passed_idx.append(idx)
         else:
             failed_idx.append(idx)
@@ -451,7 +472,7 @@ def apply_visual_constraints(
 
     if count_mode != "fixed" or (max_clips is not None and kept_count >= max_clips):
         print(
-            f"[find] visual constraint (face >= {constraint.min_seconds:.1f}s): "
+            f"[find] visual constraint (face >= {threshold:.1f}s): "
             f"kept {kept_count}/{total} clip(s)"
         )
         out_clips = [clips[i] for i in passed_idx]
@@ -488,7 +509,70 @@ def apply_visual_constraints(
         else ""
     )
     print(
-        f"[find] visual constraint (face >= {constraint.min_seconds:.1f}s): "
+        f"[find] visual constraint (face >= {threshold:.1f}s): "
         f"kept {kept_count}/{total} clip(s){suffix}"
     )
     return out_clips, out_details
+
+
+def filter_clips_by_face_duration(
+    clips: list[dict],
+    source_mp4: Path,
+    min_face_seconds: float,
+    cfg: dict,
+    count_mode: str = "auto",
+    *,
+    max_clips: int | None = None,
+    bounds_fn: Callable[[dict, dict], tuple[float, float]] | None = None,
+    sample_fps: float = 2.0,
+) -> list[dict]:
+    """Filter (or heavily penalize in fixed mode) candidate clips failing min_face_seconds."""
+    out_clips, _ = _enforce_face_duration(
+        clips,
+        source_mp4,
+        min_face_seconds,
+        cfg,
+        count_mode=count_mode,
+        max_clips=max_clips,
+        bounds_fn=bounds_fn,
+        sample_fps=sample_fps,
+    )
+    return out_clips
+
+
+def apply_visual_constraints(
+    clips: list[dict],
+    workspace: Path,
+    cfg: dict,
+    ai_instructions: str | None,
+    *,
+    min_face_seconds: float = 0.0,
+    count_mode: str = "auto",
+    max_clips: int | None = None,
+    bounds_fn: Callable[[dict, dict], tuple[float, float]] | None = None,
+    details: list[str] | None = None,
+    sample_fps: float = 2.0,
+) -> tuple[list[dict], list[str] | None]:
+    """Enforce visual face-duration constraints from explicit min_face_seconds and/or ai_instructions."""
+    constraint = parse_face_duration_constraint(ai_instructions)
+    threshold = effective_min_face_seconds(min_face_seconds, ai_instructions)
+    if threshold <= 0.0 or not clips:
+        return clips, details
+
+    if constraint is not None and constraint.identity_requested:
+        print(
+            "[find] note: facial identity recognition is not performed; "
+            f"verifying generic face presence (>= {threshold:.1f}s) instead"
+        )
+
+    return _enforce_face_duration(
+        clips,
+        workspace / "source.mp4",
+        threshold,
+        cfg,
+        count_mode=count_mode,
+        max_clips=max_clips,
+        bounds_fn=bounds_fn,
+        details=details,
+        sample_fps=sample_fps,
+    )

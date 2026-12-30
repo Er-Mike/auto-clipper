@@ -1371,6 +1371,19 @@ textarea {
   max-height: 220px;
 }
 
+.ai-face-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 4px;
+}
+
+.ai-face-stepper {
+  width: 132px;
+  flex-shrink: 0;
+}
+
 .ai-instructions-field .helper-text {
   margin-top: 2px;
   line-height: 1.42;

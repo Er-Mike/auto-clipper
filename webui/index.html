@@ -272,10 +272,14 @@
                         id="pipe-ai-instructions"
                         rows="3"
                         maxlength="2000"
-                        placeholder='e.g. "Clips must include moments where a boss fight happens" or "Show a face for at least 5 seconds"'
+                        placeholder='e.g. "Clips must include moments where X happens" or "Face visible for at least 5 seconds"'
                       ></textarea>
+                      <div class="ai-face-row">
+                        <span class="field-label" id="pipe-min-face-label">Min. face on camera (s)</span>
+                        <div class="ui-stepper ai-face-stepper" id="pipe-min-face-seconds" data-min="0" data-max="60" data-step="0.5" data-value="0"></div>
+                      </div>
                       <p class="helper-text" id="pipe-ai-instructions-hint">
-                        Event/content rules guide <span class="mono">llm</span> / <span class="mono">hybrid</span> / <span class="mono">ollama</span> / <span class="mono">manual</span> modes; face-duration rules are verified locally on video frames.
+                        Semantic/event instructions (EN or IT) work in <span class="mono">llm</span> / <span class="mono">hybrid</span> / <span class="mono">ollama</span> / <span class="mono">manual</span> modes; face-duration rules are checked locally on video frames.
                       </p>
                     </div>
 

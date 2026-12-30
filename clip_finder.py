@@ -615,11 +615,14 @@ def _write_clips_meta(
     count_mode: str = "auto",
     min_score: float | None = None,
     ai_instructions: str = "",
+    min_face_seconds: float = 0.0,
 ) -> None:
     eff_min = round(
         float(min_score if min_score is not None else ccfg.get("auto_min_score", DEFAULT_AUTO_MIN_SCORE)),
         3,
     )
+    cleaned_ai = clip_constraints.clean_instructions(ai_instructions)
+    eff_face = clip_constraints.effective_min_face_seconds(min_face_seconds, cleaned_ai)
     meta = {
         "mode": mode,
         "count_mode": count_mode,
@@ -628,7 +631,9 @@ def _write_clips_meta(
         "clips_count": int(count),
         "min_seconds": float(ccfg["min_seconds"]),
         "max_seconds": float(ccfg["max_seconds"]),
-        "ai_instructions_hash": clip_constraints.instructions_hash(ai_instructions),
+        "ai_instructions": cleaned_ai,
+        "ai_instructions_hash": clip_constraints.instructions_hash(cleaned_ai),
+        "min_face_seconds": round(eff_face, 3),
         "clips_mtime_ns": clips_path.stat().st_mtime_ns,
         "transcript_mtime_ns": transcript.stat().st_mtime_ns,
     }
@@ -658,12 +663,14 @@ def clips_need_refresh(
     count_mode: str = "auto",
     min_score: float | None = None,
     ai_instructions: str = "",
+    min_face_seconds: float = 0.0,
 ) -> bool:
     """True when an auto/LLM-generated clips.json exists on disk but was built for different selection parameters."""
     if mode == "manual":
         return False
     count_mode, eff_min = resolve_count_settings(cfg, count_mode, min_score)
     ai_hash = clip_constraints.instructions_hash(ai_instructions)
+    eff_face = clip_constraints.effective_min_face_seconds(min_face_seconds, ai_instructions)
     clips_path = workspace / "clips.json"
     transcript = workspace / "transcript.txt"
     if not (clips_path.exists() and transcript.exists()):
@@ -672,11 +679,18 @@ def clips_need_refresh(
     if meta is not None:
         if meta.get("hand_edited") or meta.get("clips_mtime_ns") != clips_path.stat().st_mtime_ns:
             return False  # hand-edited after generation; never overwrite silently
+        meta_ai_hash = (
+            str(meta["ai_instructions_hash"])
+            if "ai_instructions_hash" in meta
+            else clip_constraints.instructions_hash(meta.get("ai_instructions"))
+        )
+        meta_face = float(meta.get("min_face_seconds", 0.0) or 0.0)
         if (
             meta.get("max_clips") != max_clips
             or meta.get("mode") != mode
             or meta.get("count_mode") != count_mode
-            or str(meta.get("ai_instructions_hash", "")) != ai_hash
+            or meta_ai_hash != ai_hash
+            or abs(meta_face - eff_face) > 1e-6
         ):
             return True
         meta_min = meta.get("min_score")
@@ -691,7 +705,7 @@ def clips_need_refresh(
         return False
     if not items or any("enabled" in it for it in items) or not any(it.get("score") is not None for it in items):
         return False  # hand-reviewed or custom/manual clips; preserve as-is
-    if ai_hash:
+    if ai_hash or eff_face > 0.0:
         return True
     if count_mode == "auto":
         return len(items) > max_clips or any(
@@ -3049,6 +3063,7 @@ def find_clips(
     count_mode: str | None = None,
     min_score: float | None = None,
     ai_instructions: str = "",
+    min_face_seconds: float = 0.0,
 ) -> list[dict] | None:
     """Returns the validated clip list (possibly [] in auto count_mode), or None when manual mode awaits clips.json."""
     if mode not in MODES:
@@ -3056,7 +3071,7 @@ def find_clips(
     count_mode, eff_min = resolve_count_settings(cfg, count_mode, min_score)
     ai_instructions = clip_constraints.clean_instructions(ai_instructions)
     ai_hash = clip_constraints.instructions_hash(ai_instructions)
-    face_constraint = clip_constraints.parse_face_duration_constraint(ai_instructions)
+    eff_min_face = clip_constraints.effective_min_face_seconds(min_face_seconds, ai_instructions)
     transcript = workspace / "transcript.txt"
     if not transcript.exists():
         raise FileNotFoundError(f"{transcript} not found - run the transcribe step first")
@@ -3094,8 +3109,16 @@ def find_clips(
             elif (meta.get("min_seconds") != float(ccfg["min_seconds"])
                   or meta.get("max_seconds") != float(ccfg["max_seconds"])):
                 stale_reason = "clip duration bounds changed"
-            elif str(meta.get("ai_instructions_hash", "")) != ai_hash:
+            elif (
+                str(meta["ai_instructions_hash"])
+                if "ai_instructions_hash" in meta
+                else clip_constraints.instructions_hash(meta.get("ai_instructions"))
+            ) != ai_hash:
                 stale_reason = "custom AI instructions changed"
+            elif abs(float(meta.get("min_face_seconds", 0.0) or 0.0) - eff_min_face) > 1e-6:
+                stale_reason = (
+                    f"min_face_seconds changed ({float(meta.get('min_face_seconds', 0.0) or 0.0):g} -> {eff_min_face:g})"
+                )
             elif meta.get("transcript_mtime_ns") != t_mtime:
                 stale_reason = "transcript.txt was updated"
 
@@ -3107,8 +3130,8 @@ def find_clips(
                 stale_reason = f"cached clips.json is no longer valid ({exc})"
             else:
                 is_reviewed = any("enabled" in c for c in clips)
-                if meta is None and not is_reviewed and ai_hash:
-                    stale_reason = "custom AI instructions provided"
+                if meta is None and not is_reviewed and (ai_hash or eff_min_face > 0.0):
+                    stale_reason = "custom AI instructions or min_face_seconds provided"
                 elif meta is None and not is_reviewed and count_mode == "fixed" and len(clips) != max_clips:
                     stale_reason = f"max_clips={max_clips} differs from cached clips.json ({len(clips)} clip(s))"
                 elif meta is None and not is_reviewed and count_mode == "auto" and (
@@ -3120,7 +3143,8 @@ def find_clips(
                     if meta is None and not is_reviewed:
                         _write_clips_meta(
                             workspace, clips_path, transcript, mode, max_clips, ccfg, len(clips),
-                            count_mode=count_mode, min_score=eff_min, ai_instructions=ai_instructions,
+                            count_mode=count_mode, min_score=eff_min,
+                            ai_instructions=ai_instructions, min_face_seconds=eff_min_face,
                         )
                     mode_summary = (
                         f"count_mode=auto, max_clips={max_clips}, min_score={eff_min:g}"
@@ -3141,10 +3165,10 @@ def find_clips(
         if ai_instructions and polish_mode in ("auto", "none"):
             print(
                 "[find] custom AI instructions require an LLM (--mode llm, hybrid, ollama, or manual) "
-                "for semantic event matching; applying local keyword/visual checks only."
+                "for semantic event matching; applying local face-duration check only."
             )
         words = load_words(workspace / "words.json")
-        widen_pool = bool(face_constraint is not None or (polish_mode == "hybrid" and ai_instructions))
+        widen_pool = bool(eff_min_face > 0.0 or (polish_mode == "hybrid" and ai_instructions))
         select_cap = min(max(max_clips * 2, max_clips + 4), 24) if widen_pool else max_clips
         raw_clips, details = auto_select(
             words,
@@ -3154,14 +3178,15 @@ def find_clips(
             lang=lang,
             count_mode=count_mode,
             min_score=eff_min,
-            ai_instructions=ai_instructions,
+            ai_instructions=ai_instructions if polish_mode == "hybrid" else "",
         )
-        if face_constraint is not None and raw_clips:
+        if eff_min_face > 0.0 and raw_clips:
             raw_clips, details = clip_constraints.apply_visual_constraints(
                 raw_clips,
                 workspace,
                 cfg,
                 ai_instructions,
+                min_face_seconds=eff_min_face,
                 count_mode=count_mode,
                 max_clips=max_clips,
                 bounds_fn=clip_bounds,
@@ -3228,7 +3253,8 @@ def find_clips(
         _save(local_clips, clips_path, details, backup=True)
         _write_clips_meta(
             workspace, clips_path, transcript, mode, max_clips, ccfg, len(local_clips),
-            count_mode=count_mode, min_score=eff_min, ai_instructions=ai_instructions,
+            count_mode=count_mode, min_score=eff_min,
+            ai_instructions=ai_instructions, min_face_seconds=eff_min_face,
         )
         return local_clips
 
@@ -3315,12 +3341,13 @@ def find_clips(
 
         norm = normalize_clips(items, segs, ccfg, snap=True, default_score=None, tcfg=tcfg, lang=lang)
         kept = dedupe(norm, ratio)
-        if face_constraint is not None and kept:
+        if eff_min_face > 0.0 and kept:
             kept, _ = clip_constraints.apply_visual_constraints(
                 kept,
                 workspace,
                 cfg,
                 ai_instructions,
+                min_face_seconds=eff_min_face,
                 count_mode=count_mode,
                 max_clips=max_clips,
                 bounds_fn=clip_bounds,
@@ -3402,7 +3429,8 @@ def find_clips(
         _save(clips, clips_path, backup=True)
         _write_clips_meta(
             workspace, clips_path, transcript, mode, max_clips, ccfg, len(clips),
-            count_mode=count_mode, min_score=eff_min, ai_instructions=ai_instructions,
+            count_mode=count_mode, min_score=eff_min,
+            ai_instructions=ai_instructions, min_face_seconds=eff_min_face,
         )
         return clips
 
@@ -3432,12 +3460,13 @@ def find_clips(
             raise ValueError(f"{clips_path} does not contain valid JSON")
         norm = normalize_clips(raw_items, segs, ccfg, snap=False, tcfg=tcfg, lang=lang)
         kept = dedupe(norm, ratio)
-        if face_constraint is not None and kept:
+        if eff_min_face > 0.0 and kept:
             kept, _ = clip_constraints.apply_visual_constraints(
                 kept,
                 workspace,
                 cfg,
                 ai_instructions,
+                min_face_seconds=eff_min_face,
                 count_mode=count_mode,
                 max_clips=max_clips,
                 bounds_fn=clip_bounds,

@@ -243,6 +243,7 @@ const ctx = {
         "whisper_model",
         "max_clips",
         "min_score",
+        "min_face_seconds",
         "count_mode",
         "lang",
         "split_preset",

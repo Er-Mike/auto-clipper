@@ -35,18 +35,20 @@ const AI_INSTRUCTIONS_COPY = {
   en: {
     label: "AI Clip Instructions",
     clear: "Clear",
+    minFaceLabel: "Min. face on camera (s)",
     placeholder:
-      'e.g. "Clips must include moments where a boss fight happens" or "Show a face for at least 5 seconds"',
+      'e.g. "Clips must include moments where X happens" or "Face visible for at least 5 seconds"',
     hintHtml:
-      'Event/content rules guide <span class="mono">llm</span> / <span class="mono">hybrid</span> / <span class="mono">ollama</span> / <span class="mono">manual</span> modes; face-duration rules are verified locally on video frames.',
+      'Semantic/event instructions (EN or IT) work in <span class="mono">llm</span> / <span class="mono">hybrid</span> / <span class="mono">ollama</span> / <span class="mono">manual</span> modes; face-duration rules are checked locally on video frames.',
   },
   it: {
     label: "Istruzioni AI per le Clip",
     clear: "Cancella",
+    minFaceLabel: "Min. volto in camera (s)",
     placeholder:
-      'es. "La clip deve contenere momenti in cui succede X" oppure "Mostra la faccia per almeno 5 secondi"',
+      'es. "La clip deve contenere momenti in cui succede X" oppure "Faccia visibile per almeno 5 secondi"',
     hintHtml:
-      'Le regole su eventi/contenuti guidano le modalità <span class="mono">llm</span> / <span class="mono">hybrid</span> / <span class="mono">ollama</span> / <span class="mono">manual</span>; la durata del volto è verificata in locale sui fotogrammi video.',
+      'Le istruzioni su eventi/contenuti (EN o IT) funzionano in modalità <span class="mono">llm</span> / <span class="mono">hybrid</span> / <span class="mono">ollama</span> / <span class="mono">manual</span>; la durata del volto è verificata in locale sui fotogrammi video.',
   },
 };
 
@@ -64,10 +66,12 @@ function syncAiInstructionsLocale() {
   const input = $("pipe-ai-instructions");
   const hint = $("pipe-ai-instructions-hint");
   const clearBtn = $("pipe-ai-instructions-clear");
+  const faceLabel = $("pipe-min-face-label");
   if (label) label.textContent = copy.label;
   if (input) input.placeholder = copy.placeholder;
   if (hint) hint.innerHTML = copy.hintHtml;
   if (clearBtn) clearBtn.textContent = copy.clear;
+  if (faceLabel) faceLabel.textContent = copy.minFaceLabel;
 }
 
 export function getSelectedPlatformsFromPipeline() {
@@ -94,6 +98,7 @@ export function getPipelineFormPayload(overrides = {}) {
     max_clips: Math.max(1, Math.round(getStepper("pipe-max-clips") || 8)),
     min_score: Number(getSlider("pipe-min-score") || 6.0),
     ai_instructions: ($("pipe-ai-instructions")?.value || "").trim(),
+    min_face_seconds: Math.max(0, Number(getStepper("pipe-min-face-seconds") || 0)),
     layout: selectedLayout || "smart_split",
     split_preset: getSelectValue("pipe-split-preset") || "cam_bottom_left",
     profile: getSelectValue("top-profile-select") || "",
@@ -140,6 +145,7 @@ export function collectPipelineUiState() {
     platforms: getSelectedPlatformsFromPipeline(),
     advanced_open: !$("pipe-adv-body").hidden,
     ai_instructions: ($("pipe-ai-instructions")?.value || "").trim(),
+    min_face_seconds: Math.max(0, Number(getStepper("pipe-min-face-seconds") || 0)),
     pipeline_stage_tab: activeStageTab || "split",
   };
 }
@@ -172,6 +178,7 @@ export function hydratePipeline(boot, { skipStageLoad = false } = {}) {
   if ($("pipe-ai-instructions")) {
     $("pipe-ai-instructions").value = String(config.clips?.ai_instructions || "").trim();
   }
+  setStepper("pipe-min-face-seconds", Math.max(0, Number(config.clips?.min_face_seconds ?? 0)), true);
 
   syncCountModeUI();
   syncAiInstructionsLocale();
@@ -260,6 +267,9 @@ export function hydratePipelineUiState(uiState = {}) {
   if (typeof uiState.ai_instructions === "string" && $("pipe-ai-instructions")) {
     $("pipe-ai-instructions").value = uiState.ai_instructions;
   }
+  if (typeof uiState.min_face_seconds === "number" && Number.isFinite(uiState.min_face_seconds)) {
+    setStepper("pipe-min-face-seconds", Math.max(0, Math.min(60, uiState.min_face_seconds)), true);
+  }
   if (typeof uiState.pipeline_stage_tab === "string") {
     setStageTabVisual(uiState.pipeline_stage_tab);
   }
@@ -290,6 +300,7 @@ export function resetPipelineUiControls(boot) {
   if ($("pipe-ai-instructions")) {
     $("pipe-ai-instructions").value = String(boot?.config?.clips?.ai_instructions || "").trim();
   }
+  setStepper("pipe-min-face-seconds", Math.max(0, Number(boot?.config?.clips?.min_face_seconds ?? 0)), true);
   setSwitch("pipe-force", false, true);
   updateQueueCounter();
   syncCountModeUI();
@@ -656,6 +667,10 @@ export function initPipelineView(ctx) {
     syncAiInstructionsClearBtn();
     updateUiState({ ai_instructions: "" }, { immediate: true });
     input.focus();
+  });
+  $("pipe-min-face-seconds")?.addEventListener("change", (e) => {
+    const val = Math.max(0, Math.min(60, Number(e.detail.value) || 0));
+    updateUiState({ min_face_seconds: val });
   });
 
   // Surgical Whisper model persistence (workspace/config.local.json + ui_state.json)

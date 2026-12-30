@@ -270,6 +270,11 @@ def _sanitize_ui_state(raw: Any) -> dict[str, Any]:
     if isinstance(ai_instructions, str):
         out["ai_instructions"] = clip_constraints.clean_instructions(ai_instructions)
 
+    min_face_seconds = raw.get("min_face_seconds")
+    if isinstance(min_face_seconds, (int, float)) and not isinstance(min_face_seconds, bool):
+        clamped_face = max(0.0, min(60.0, float(min_face_seconds)))
+        out["min_face_seconds"] = round(clamped_face * 2.0) / 2.0
+
     return out
 
 
@@ -893,6 +898,7 @@ class RunPipelineRequest(BaseModel):
     max_clips: int = 8
     min_score: float = 6.0
     ai_instructions: str = ""
+    min_face_seconds: float = 0.0
     layout: str = "smart_split"
     split_preset: str = "cam_bottom_left"
     profile: str = ""
@@ -1308,6 +1314,8 @@ def _build_main_command(req: RunPipelineRequest) -> tuple[list[str], bool, bool]
 
     if req.max_clips < 1:
         raise HTTPException(status_code=400, detail="Max clips must be at least 1.")
+    if req.min_face_seconds < 0:
+        raise HTTPException(status_code=400, detail="Min face seconds must be >= 0.")
     if req.only.strip():
         try:
             _parse_only_check(req.only.strip())
@@ -1379,6 +1387,9 @@ def _build_main_command(req: RunPipelineRequest) -> tuple[list[str], bool, bool]
     ai_instructions = clip_constraints.clean_instructions(req.ai_instructions)
     if ai_instructions:
         cmd.extend(["--ai-instructions", ai_instructions])
+    if req.min_face_seconds and float(req.min_face_seconds) > 0.0:
+        face_s = round(max(0.0, float(req.min_face_seconds)), 2)
+        cmd.extend(["--min-face-seconds", f"{face_s:.1f}"])
     cmd.extend(["--layout", req.layout or "smart_split"])
     cmd.extend(["--split-preset", req.split_preset or "cam_bottom_left"])
 
@@ -2402,6 +2413,7 @@ def api_config_pipeline(req: PipelineConfigRequest) -> dict[str, Any]:
             "max_clips",
             "end_pad_seconds",
             "ai_instructions",
+            "min_face_seconds",
         ),
         "audio": ("normalize", "target_lufs", "true_peak_db", "lra", "two_pass_loudnorm", "highpass_hz", "cut_silences", "silence_threshold_db", "min_silence_seconds"),
         "cover": ("enabled", "attach_to_mp4", "jpeg_quality", "font", "max_words", "max_lines", "uppercase", "censor_profanity", "show_mood_badge"),
@@ -2426,6 +2438,8 @@ def api_config_pipeline(req: PipelineConfigRequest) -> dict[str, Any]:
                         val = bool(val)
                     elif sec == "clips" and k == "ai_instructions":
                         val = clip_constraints.clean_instructions(val)
+                    elif sec == "clips" and k == "min_face_seconds":
+                        val = round(max(0.0, float(val or 0.0)), 2)
                     sec_patch[k] = val
             if sec_patch:
                 patch[sec] = sec_patch
