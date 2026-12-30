@@ -31,6 +31,45 @@ const SINGLE_STEP_ITEMS = [
   { value: "copy", label: "Regenerate Social Copy", hint: "Refresh titles, descriptions & hashtags" },
 ];
 
+const AI_INSTRUCTIONS_COPY = {
+  en: {
+    label: "AI Clip Instructions",
+    clear: "Clear",
+    placeholder:
+      'e.g. "Clips must include moments where a boss fight happens" or "Show a face for at least 5 seconds"',
+    hintHtml:
+      'Event/content rules guide <span class="mono">llm</span> / <span class="mono">hybrid</span> / <span class="mono">ollama</span> / <span class="mono">manual</span> modes; face-duration rules are verified locally on video frames.',
+  },
+  it: {
+    label: "Istruzioni AI per le Clip",
+    clear: "Cancella",
+    placeholder:
+      'es. "La clip deve contenere momenti in cui succede X" oppure "Mostra la faccia per almeno 5 secondi"',
+    hintHtml:
+      'Le regole su eventi/contenuti guidano le modalità <span class="mono">llm</span> / <span class="mono">hybrid</span> / <span class="mono">ollama</span> / <span class="mono">manual</span>; la durata del volto è verificata in locale sui fotogrammi video.',
+  },
+};
+
+function syncAiInstructionsClearBtn() {
+  const input = $("pipe-ai-instructions");
+  const btn = $("pipe-ai-instructions-clear");
+  if (!input || !btn) return;
+  btn.hidden = !input.value.trim();
+}
+
+function syncAiInstructionsLocale() {
+  const lang = (getSelectValue("pipe-lang") || document.documentElement.lang || "en").toLowerCase();
+  const copy = lang.startsWith("it") ? AI_INSTRUCTIONS_COPY.it : AI_INSTRUCTIONS_COPY.en;
+  const label = $("pipe-ai-instructions-label");
+  const input = $("pipe-ai-instructions");
+  const hint = $("pipe-ai-instructions-hint");
+  const clearBtn = $("pipe-ai-instructions-clear");
+  if (label) label.textContent = copy.label;
+  if (input) input.placeholder = copy.placeholder;
+  if (hint) hint.innerHTML = copy.hintHtml;
+  if (clearBtn) clearBtn.textContent = copy.clear;
+}
+
 export function getSelectedPlatformsFromPipeline() {
   const plats = [];
   if (getSwitch("pipe-plat-tiktok")) plats.push("tiktok");
@@ -54,6 +93,7 @@ export function getPipelineFormPayload(overrides = {}) {
     count_mode: getSelectValue("pipe-count-mode") || "auto",
     max_clips: Math.max(1, Math.round(getStepper("pipe-max-clips") || 8)),
     min_score: Number(getSlider("pipe-min-score") || 6.0),
+    ai_instructions: ($("pipe-ai-instructions")?.value || "").trim(),
     layout: selectedLayout || "smart_split",
     split_preset: getSelectValue("pipe-split-preset") || "cam_bottom_left",
     profile: getSelectValue("top-profile-select") || "",
@@ -99,6 +139,7 @@ export function collectPipelineUiState() {
     publish_every: getSelectValue("pipe-publish-every") || "3h",
     platforms: getSelectedPlatformsFromPipeline(),
     advanced_open: !$("pipe-adv-body").hidden,
+    ai_instructions: ($("pipe-ai-instructions")?.value || "").trim(),
     pipeline_stage_tab: activeStageTab || "split",
   };
 }
@@ -128,8 +169,13 @@ export function hydratePipeline(boot, { skipStageLoad = false } = {}) {
   setSwitch("pipe-cut-silences", Boolean(config.audio?.cut_silences ?? false));
   setSwitch("pipe-auto-post", Boolean(config.tiktok?.auto_post_after_render ?? false));
   setSwitch("pipe-plat-buffer", Boolean(config.buffer?.enabled ?? false));
+  if ($("pipe-ai-instructions")) {
+    $("pipe-ai-instructions").value = String(config.clips?.ai_instructions || "").trim();
+  }
 
   syncCountModeUI();
+  syncAiInstructionsLocale();
+  syncAiInstructionsClearBtn();
   renderPipelinePlatformDots(platforms);
   updatePipelineWorkspaceBadges(workspace);
   updateQueueCounter();
@@ -211,6 +257,9 @@ export function hydratePipelineUiState(uiState = {}) {
   if (typeof uiState.advanced_open === "boolean") {
     setAdvancedAccordionOpen(uiState.advanced_open);
   }
+  if (typeof uiState.ai_instructions === "string" && $("pipe-ai-instructions")) {
+    $("pipe-ai-instructions").value = uiState.ai_instructions;
+  }
   if (typeof uiState.pipeline_stage_tab === "string") {
     setStageTabVisual(uiState.pipeline_stage_tab);
   }
@@ -222,6 +271,8 @@ export function hydratePipelineUiState(uiState = {}) {
   setSwitch("pipe-force", false, true);
   updateQueueCounter();
   syncCountModeUI();
+  syncAiInstructionsLocale();
+  syncAiInstructionsClearBtn();
 }
 
 export function resetPipelineUiControls(boot) {
@@ -236,16 +287,24 @@ export function resetPipelineUiControls(boot) {
   $("pipe-sources").value = "";
   $("pipe-only").value = "";
   $("pipe-time-range").value = "";
+  if ($("pipe-ai-instructions")) {
+    $("pipe-ai-instructions").value = String(boot?.config?.clips?.ai_instructions || "").trim();
+  }
   setSwitch("pipe-force", false, true);
   updateQueueCounter();
   syncCountModeUI();
+  syncAiInstructionsLocale();
+  syncAiInstructionsClearBtn();
 }
 
 export function applyProfileDefaultsToForm(profile) {
   if (!profile) return;
   if (profile.layout) setLayoutPill(profile.layout);
   if (profile.split_preset) setSelectValue("pipe-split-preset", profile.split_preset);
-  if (profile.lang) setSelectValue("pipe-lang", profile.lang);
+  if (profile.lang) {
+    setSelectValue("pipe-lang", profile.lang);
+    syncAiInstructionsLocale();
+  }
   if (profile.mode) setSelectValue("pipe-mode", profile.mode);
   if (profile.audio) {
     setSwitch("pipe-normalize", Boolean(profile.audio.normalize ?? true));
@@ -550,7 +609,10 @@ export function initPipelineView(ctx) {
 
   // Core recurring Pipeline controls -> debounced UI state persistence
   $("pipe-mode").addEventListener("change", (e) => updateUiState({ mode: e.detail.value }));
-  $("pipe-lang").addEventListener("change", (e) => updateUiState({ lang: e.detail.value }));
+  $("pipe-lang").addEventListener("change", (e) => {
+    syncAiInstructionsLocale();
+    updateUiState({ lang: e.detail.value });
+  });
   $("pipe-max-clips").addEventListener("change", (e) =>
     updateUiState({ max_clips: Math.max(1, Math.round(Number(e.detail.value) || 8)) })
   );
@@ -580,6 +642,20 @@ export function initPipelineView(ctx) {
     const open = $("pipe-adv-body").hidden;
     setAdvancedAccordionOpen(open);
     updateUiState({ advanced_open: open });
+  });
+
+  // Custom AI clip instructions (persisted in workspace/ui_state.json, never mutates config.json)
+  $("pipe-ai-instructions")?.addEventListener("input", (e) => {
+    syncAiInstructionsClearBtn();
+    updateUiState({ ai_instructions: e.target.value.trim() });
+  });
+  $("pipe-ai-instructions-clear")?.addEventListener("click", () => {
+    const input = $("pipe-ai-instructions");
+    if (!input) return;
+    input.value = "";
+    syncAiInstructionsClearBtn();
+    updateUiState({ ai_instructions: "" }, { immediate: true });
+    input.focus();
   });
 
   // Surgical Whisper model persistence (workspace/config.local.json + ui_state.json)

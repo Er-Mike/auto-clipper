@@ -1366,6 +1366,16 @@ textarea {
   gap: 12px;
 }
 
+.ai-instructions-field textarea {
+  min-height: 74px;
+  max-height: 220px;
+}
+
+.ai-instructions-field .helper-text {
+  margin-top: 2px;
+  line-height: 1.42;
+}
+
 .toggles-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

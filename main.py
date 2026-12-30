@@ -124,6 +124,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-score", type=float, default=None,
                    help="Minimum 1-10 quality score required in --count-mode auto "
                         "(default: clips.auto_min_score in config.json; ignored in fixed mode)")
+    p.add_argument("--ai-instructions", type=str, default=None,
+                   help="Optional natural-language instructions for AI clip selection "
+                        "(e.g. specific events to include or minimum face visibility)")
     p.add_argument("--layout", choices=LAYOUTS, default="smart_face", action=_TrackExplicitAction,
                    help="Reframing layout (smart_split = scene-aware split-screen for streams / reaction videos)")
     p.add_argument("--step", choices=(*STEPS, "cover", "copy", "publish", "all"), default="all",
@@ -470,6 +473,11 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.min_score is not None and not (1.0 <= args.min_score <= 10.0):
         parser.error("--min-score must be between 1.0 and 10.0")
     count_mode, min_score = clip_finder.resolve_count_settings(cfg, args.count_mode, args.min_score)
+    ai_instructions = (
+        args.ai_instructions
+        if args.ai_instructions is not None
+        else str(cfg.get("clips", {}).get("ai_instructions", "") or "")
+    ).strip()
 
     if args.tiktok_disconnect:
         if not tiktok.disconnect_account(root_workspace, cfg):
@@ -701,6 +709,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             max_clips=max_clips,
             count_mode=count_mode,
             min_score=min_score,
+            ai_instructions=ai_instructions,
             want_publish=want_publish,
             publish_interval=publish_interval,
             download_kwargs=download_kwargs,
@@ -736,6 +745,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             lang=args.lang,
             count_mode=count_mode,
             min_score=min_score,
+            ai_instructions=ai_instructions,
         )
         if clips is None:  # manual mode, still waiting for the pasted JSON
             if "render" in steps:
@@ -754,10 +764,21 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if "render" in steps:
         if (
             "find" not in steps
-            and (args.max_clips is not None or args.count_mode is not None or args.min_score is not None)
+            and (
+                args.max_clips is not None
+                or args.count_mode is not None
+                or args.min_score is not None
+                or args.ai_instructions is not None
+            )
             and not only
             and clip_finder.clips_need_refresh(
-                workspace, cfg, args.mode, max_clips, count_mode=count_mode, min_score=min_score
+                workspace,
+                cfg,
+                args.mode,
+                max_clips,
+                count_mode=count_mode,
+                min_score=min_score,
+                ai_instructions=ai_instructions,
             )
         ):
             refreshed = clip_finder.find_clips(
@@ -769,6 +790,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 lang=args.lang,
                 count_mode=count_mode,
                 min_score=min_score,
+                ai_instructions=ai_instructions,
             )
             if refreshed is not None and len(refreshed) == 0:
                 print(
@@ -999,6 +1021,7 @@ def _run_batch(
     want_publish: bool,
     publish_interval: float | None,
     download_kwargs: dict | None = None,
+    ai_instructions: str = "",
 ) -> int:
     """Process 2+ videos in isolated workspace/batch/<key>/ folders with collision-free output stems."""
     total = len(urls)
@@ -1047,6 +1070,7 @@ def _run_batch(
                         lang=args.lang,
                         count_mode=count_mode,
                         min_score=min_score,
+                        ai_instructions=ai_instructions,
                     )
                     if clips is None:
                         note = f"waiting for manual clips.json in {video_ws}"
@@ -1064,10 +1088,21 @@ def _run_batch(
                 if "render" in steps:
                     if (
                         "find" not in steps
-                        and (args.max_clips is not None or args.count_mode is not None or args.min_score is not None)
+                        and (
+                            args.max_clips is not None
+                            or args.count_mode is not None
+                            or args.min_score is not None
+                            or args.ai_instructions is not None
+                        )
                         and not only
                         and clip_finder.clips_need_refresh(
-                            video_ws, cfg, args.mode, max_clips, count_mode=count_mode, min_score=min_score
+                            video_ws,
+                            cfg,
+                            args.mode,
+                            max_clips,
+                            count_mode=count_mode,
+                            min_score=min_score,
+                            ai_instructions=ai_instructions,
                         )
                     ):
                         refreshed = clip_finder.find_clips(
@@ -1079,6 +1114,7 @@ def _run_batch(
                             lang=args.lang,
                             count_mode=count_mode,
                             min_score=min_score,
+                            ai_instructions=ai_instructions,
                         )
                         if refreshed is not None and len(refreshed) == 0:
                             note = f"0 clips met min_score={min_score:.1f}"

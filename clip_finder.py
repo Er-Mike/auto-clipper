@@ -26,6 +26,7 @@ from pathlib import Path
 import numpy as np
 import requests
 
+import clip_constraints
 import llm_client
 from transcriber import hms
 
@@ -292,7 +293,8 @@ def _lang_name(lang: str | None) -> str:
 def build_prompt(chunk, index: int, total: int, ccfg: dict, as_object: bool = False,
                  tagger=None, per_chunk: tuple[int, int] = (3, 6), lang: str = "en",
                  used_titles: list[str] | None = None, used_tags: list[str] | None = None,
-                 count_mode: str = "auto", min_score: float | None = None) -> str:
+                 count_mode: str = "auto", min_score: float | None = None,
+                 ai_instructions: str = "") -> str:
     lo, hi = int(ccfg["min_seconds"]), int(ccfg["max_seconds"])
     aim_lo, aim_hi = max(lo, 30), min(hi, 60)
     if aim_lo > aim_hi:
@@ -348,10 +350,11 @@ def build_prompt(chunk, index: int, total: int, ccfg: dict, as_object: bool = Fa
             f"- Previous post_titles: {prev_t}\n"
             f"- Previous topic hashtags: {prev_h}\n"
         )
+    custom_block = clip_constraints.format_prompt_instructions(ai_instructions, count_mode=count_mode)
     return f"""You are a short-form video editor who finds viral moments in livestream and YouTube transcripts for {target_lang}-speaking TikTok, Instagram Reels and YouTube Shorts audiences.
 
 Below is chunk {index} of {total} of a transcript ({hms(chunk[0][0])} to {hms(chunk[-1][1])}). Every line looks like "[HH:MM:SS - HH:MM:SS] spoken text".
-{tag_help}{diversity_note}
+{tag_help}{diversity_note}{custom_block}
 TASK
 {task_instruction}
 
@@ -611,6 +614,7 @@ def _write_clips_meta(
     count: int,
     count_mode: str = "auto",
     min_score: float | None = None,
+    ai_instructions: str = "",
 ) -> None:
     eff_min = round(
         float(min_score if min_score is not None else ccfg.get("auto_min_score", DEFAULT_AUTO_MIN_SCORE)),
@@ -624,6 +628,7 @@ def _write_clips_meta(
         "clips_count": int(count),
         "min_seconds": float(ccfg["min_seconds"]),
         "max_seconds": float(ccfg["max_seconds"]),
+        "ai_instructions_hash": clip_constraints.instructions_hash(ai_instructions),
         "clips_mtime_ns": clips_path.stat().st_mtime_ns,
         "transcript_mtime_ns": transcript.stat().st_mtime_ns,
     }
@@ -652,11 +657,13 @@ def clips_need_refresh(
     max_clips: int,
     count_mode: str = "auto",
     min_score: float | None = None,
+    ai_instructions: str = "",
 ) -> bool:
     """True when an auto/LLM-generated clips.json exists on disk but was built for different selection parameters."""
     if mode == "manual":
         return False
     count_mode, eff_min = resolve_count_settings(cfg, count_mode, min_score)
+    ai_hash = clip_constraints.instructions_hash(ai_instructions)
     clips_path = workspace / "clips.json"
     transcript = workspace / "transcript.txt"
     if not (clips_path.exists() and transcript.exists()):
@@ -669,6 +676,7 @@ def clips_need_refresh(
             meta.get("max_clips") != max_clips
             or meta.get("mode") != mode
             or meta.get("count_mode") != count_mode
+            or str(meta.get("ai_instructions_hash", "")) != ai_hash
         ):
             return True
         meta_min = meta.get("min_score")
@@ -683,6 +691,8 @@ def clips_need_refresh(
         return False
     if not items or any("enabled" in it for it in items) or not any(it.get("score") is not None for it in items):
         return False  # hand-reviewed or custom/manual clips; preserve as-is
+    if ai_hash:
+        return True
     if count_mode == "auto":
         return len(items) > max_clips or any(
             it.get("score") is not None and float(it["score"]) < eff_min for it in items
@@ -2135,7 +2145,14 @@ class _Engine:
     """Sliding-window highlight scorer: audio excitement + speech pacing + linguistic hooks, with dead-air,
     filler/sponsor and boundary penalties. Candidate windows always start/end on sentence boundaries."""
 
-    def __init__(self, words: list[dict], profile: AudioProfile | None, cfg: dict, lang: str = "en"):
+    def __init__(
+        self,
+        words: list[dict],
+        profile: AudioProfile | None,
+        cfg: dict,
+        lang: str = "en",
+        ai_instructions: str = "",
+    ):
         ccfg, acfg = cfg["clips"], cfg.get("auto", {})
         self.ccfg = ccfg
         self.tcfg = cfg.get("tiktok", {})
@@ -2170,9 +2187,17 @@ class _Engine:
 
         self.sents = build_sentences(words, float(acfg.get("sentence_gap_seconds", 0.7)))
         self.corpus = CorpusStats.from_segments([(s.start, s.end, s.text) for s in self.sents])
+        self.instruction_keywords = clip_constraints.extract_instruction_keywords(ai_instructions)
+        self._sent_kw_mask: list[int] = []
         n = self.n = len(self.sents)
         if n == 0:
             return
+        if self.instruction_keywords:
+            kw_pats = [re.compile(r"\b" + re.escape(k) + r"\b", re.IGNORECASE) for k in self.instruction_keywords]
+            self._sent_kw_mask = [
+                sum(1 << idx for idx, pat in enumerate(kw_pats) if pat.search(s.text))
+                for s in self.sents
+            ]
         self.s0 = np.array([s.start for s in self.sents])
         self.s1 = np.array([s.end for s in self.sents])
         gap = np.zeros(n)
@@ -2296,6 +2321,13 @@ class _Engine:
             raw *= 0.85                                       # ends mid-sentence (relaxed mode only)
         if has_bad_gap or has_edge_filler:
             raw *= 0.55                                       # emergency fallback penalty in fixed count_mode
+        if self._sent_kw_mask:
+            kw_mask = 0
+            for idx in range(a, b + 1):
+                kw_mask |= self._sent_kw_mask[idx]
+            if kw_mask:
+                hits = kw_mask.bit_count()
+                raw += min(0.22, 0.12 + 0.05 * (hits - 1))
         return _Cand(min(1.0, raw), audio, pacing, hook, penalty, peak_t, peak_db, peak_jump, speed, burst)
 
     def generate(
@@ -2629,9 +2661,12 @@ def auto_select(
     lang: str = "en",
     count_mode: str = "auto",
     min_score: float | None = None,
+    ai_instructions: str = "",
 ):
     """Local highlight detector. Returns (clips with float start/end seconds, one explanation string per clip)."""
-    return _Engine(words, profile, cfg, lang=lang).run(max_clips, count_mode=count_mode, min_score=min_score)
+    return _Engine(words, profile, cfg, lang=lang, ai_instructions=ai_instructions).run(
+        max_clips, count_mode=count_mode, min_score=min_score
+    )
 
 
 # ----------------------------------------------------------------------------- Ollama & Cloud LLM layer
@@ -2706,6 +2741,8 @@ def refine_with_llm(
     quiet_unavailable: bool = False,
     provider: str | None = None,
     model: str | None = None,
+    ai_instructions: str = "",
+    count_mode: str = "auto",
 ) -> int:
     """Let the active Cloud/Local LLM craft distinct, clip-pertinent titles, descriptions and hashtags across the batch.
     Never raises; returns the number of updated clips."""
@@ -2747,6 +2784,12 @@ def refine_with_llm(
         else float(lcfg.get("timeout_seconds", 60))
     )
     req_max_tokens = 300 if resolved.provider == "ollama" else 600
+    cleaned_ai = clip_constraints.clean_instructions(ai_instructions) if not social_only else ""
+    custom_block = (
+        clip_constraints.format_hybrid_instructions(cleaned_ai, count_mode=count_mode)
+        if cleaned_ai
+        else ""
+    )
 
     for n, clip in enumerate(clips, 1):
         t0, t1 = parse_hms(clip["start"]), parse_hms(clip["end"])
@@ -2795,9 +2838,16 @@ def refine_with_llm(
                 "topic/entity/concept tags from THIS clip, then 1-2 niche tags and 1-2 discovery tags.\n"
             )
         else:
+            score_schema = ', "score": 8' if cleaned_ai else ""
+            score_spec = (
+                '- score: integer 1-10 reflecting both viral potential and how well THIS clip satisfies '
+                "the user's custom instructions.\n"
+                if cleaned_ai
+                else ""
+            )
             schema_hint = (
                 '{"title": "...", "hook": "...", "cover": "...", '
-                '"post_title": "...", "description": "...", "hashtags": ["#...", "#..."]}'
+                f'"post_title": "...", "description": "...", "hashtags": ["#...", "#..."]{score_schema}}}'
             )
             fields_spec = (
                 "- title: lowercase snake_case, 2-6 words, only a-z, 0-9 and underscores, naming THIS clip's specific topic.\n"
@@ -2810,6 +2860,7 @@ def refine_with_llm(
                 'cliches like "Watch until the end!".\n'
                 f"- hashtags: JSON array of 5-{max_tags} lowercase hashtags starting with '#': start with 3-4 specific "
                 "topic/entity/concept tags from THIS clip, then 1-2 niche tags and 1-2 discovery tags.\n"
+                f"{score_spec}"
             )
 
         prompt = (
@@ -2818,7 +2869,7 @@ def refine_with_llm(
             f"This is clip {n} of {len(clips)} from the same video. Every clip MUST have a completely distinct title angle, "
             "description and topic hashtags tied strictly to what happens in its own transcript.\n"
             f"DISTINCTIVE TOPICS DETECTED IN THIS CLIP: {topic_hint}\n"
-            f"{avoid_block}\n"
+            f"{avoid_block}{custom_block}\n"
             f"Return ONLY JSON: {schema_hint}\n"
             f"{fields_spec}"
             "- Only use facts and quotes that actually appear in the transcript below.\n\n"
@@ -2857,6 +2908,10 @@ def refine_with_llm(
                 clip["hook"], changed = hook, True
             if cover and 2 <= len(cover.split()) <= 7:
                 clip["cover"], changed = cover, True
+            if cleaned_ai:
+                new_score = _score(obj.get("score"))
+                if new_score is not None:
+                    clip["score"], changed = new_score, True
 
         if post_title and 3 <= len(post_title.split()) <= 16:
             clip["post_title"] = _polish_social_text(post_title, censor=censor, strip_lead_expletive=False)
@@ -2993,11 +3048,15 @@ def find_clips(
     lang: str | None = None,
     count_mode: str | None = None,
     min_score: float | None = None,
+    ai_instructions: str = "",
 ) -> list[dict] | None:
     """Returns the validated clip list (possibly [] in auto count_mode), or None when manual mode awaits clips.json."""
     if mode not in MODES:
         raise ValueError(f"unknown mode '{mode}' (use {', '.join(MODES)})")
     count_mode, eff_min = resolve_count_settings(cfg, count_mode, min_score)
+    ai_instructions = clip_constraints.clean_instructions(ai_instructions)
+    ai_hash = clip_constraints.instructions_hash(ai_instructions)
+    face_constraint = clip_constraints.parse_face_duration_constraint(ai_instructions)
     transcript = workspace / "transcript.txt"
     if not transcript.exists():
         raise FileNotFoundError(f"{transcript} not found - run the transcribe step first")
@@ -3035,6 +3094,8 @@ def find_clips(
             elif (meta.get("min_seconds") != float(ccfg["min_seconds"])
                   or meta.get("max_seconds") != float(ccfg["max_seconds"])):
                 stale_reason = "clip duration bounds changed"
+            elif str(meta.get("ai_instructions_hash", "")) != ai_hash:
+                stale_reason = "custom AI instructions changed"
             elif meta.get("transcript_mtime_ns") != t_mtime:
                 stale_reason = "transcript.txt was updated"
 
@@ -3046,7 +3107,9 @@ def find_clips(
                 stale_reason = f"cached clips.json is no longer valid ({exc})"
             else:
                 is_reviewed = any("enabled" in c for c in clips)
-                if meta is None and not is_reviewed and count_mode == "fixed" and len(clips) != max_clips:
+                if meta is None and not is_reviewed and ai_hash:
+                    stale_reason = "custom AI instructions provided"
+                elif meta is None and not is_reviewed and count_mode == "fixed" and len(clips) != max_clips:
                     stale_reason = f"max_clips={max_clips} differs from cached clips.json ({len(clips)} clip(s))"
                 elif meta is None and not is_reviewed and count_mode == "auto" and (
                     len(clips) > max_clips
@@ -3057,7 +3120,7 @@ def find_clips(
                     if meta is None and not is_reviewed:
                         _write_clips_meta(
                             workspace, clips_path, transcript, mode, max_clips, ccfg, len(clips),
-                            count_mode=count_mode, min_score=eff_min,
+                            count_mode=count_mode, min_score=eff_min, ai_instructions=ai_instructions,
                         )
                     mode_summary = (
                         f"count_mode=auto, max_clips={max_clips}, min_score={eff_min:g}"
@@ -3075,12 +3138,38 @@ def find_clips(
     tagger = make_tagger(profile, acfg)
 
     def _run_local_auto(*, polish_mode: str) -> list[dict]:
+        if ai_instructions and polish_mode in ("auto", "none"):
+            print(
+                "[find] custom AI instructions require an LLM (--mode llm, hybrid, ollama, or manual) "
+                "for semantic event matching; applying local keyword/visual checks only."
+            )
         words = load_words(workspace / "words.json")
+        widen_pool = bool(face_constraint is not None or (polish_mode == "hybrid" and ai_instructions))
+        select_cap = min(max(max_clips * 2, max_clips + 4), 24) if widen_pool else max_clips
         raw_clips, details = auto_select(
-            words, profile, cfg, max_clips, lang=lang, count_mode=count_mode, min_score=eff_min
+            words,
+            profile,
+            cfg,
+            select_cap,
+            lang=lang,
+            count_mode=count_mode,
+            min_score=eff_min,
+            ai_instructions=ai_instructions,
         )
+        if face_constraint is not None and raw_clips:
+            raw_clips, details = clip_constraints.apply_visual_constraints(
+                raw_clips,
+                workspace,
+                cfg,
+                ai_instructions,
+                count_mode=count_mode,
+                max_clips=max_clips,
+                bounds_fn=clip_bounds,
+                details=details,
+            )
+        pre_cap = select_cap if (polish_mode == "hybrid" and ai_instructions) else max_clips
         local_clips = _finalize(
-            raw_clips, ratio, max_clips, count_mode=count_mode, min_score=eff_min if count_mode == "auto" else None
+            raw_clips, ratio, pre_cap, count_mode=count_mode, min_score=eff_min if count_mode == "auto" else None
         )
         if not local_clips:
             if count_mode == "auto" and allow_zero:
@@ -3093,8 +3182,36 @@ def find_clips(
         enrich_clips_social_batch(local_clips, segs, tcfg=tcfg, lang=lang, tagger=tagger, overwrite=True)
         if polish_mode == "hybrid":
             refine_with_llm(
-                local_clips, segs, tagger, cfg, workspace=workspace, tcfg=tcfg, lang=lang, social_only=False
+                local_clips,
+                segs,
+                tagger,
+                cfg,
+                workspace=workspace,
+                tcfg=tcfg,
+                lang=lang,
+                social_only=False,
+                ai_instructions=ai_instructions,
+                count_mode=count_mode,
             )
+            if ai_instructions:
+                if count_mode == "auto":
+                    local_clips = [
+                        c for c in local_clips if c.get("score") is None or float(c["score"]) >= eff_min
+                    ]
+                if len(local_clips) > max_clips:
+                    best = sorted(
+                        local_clips, key=lambda c: (-(c.get("score") or 0.0), parse_hms(c["start"]))
+                    )[:max_clips]
+                    local_clips = sorted(best, key=lambda c: parse_hms(c["start"]))
+                _unique_titles(local_clips)
+                details = None
+                if not local_clips:
+                    if count_mode == "auto" and allow_zero:
+                        _clear_stale_clips_on_empty(workspace, clips_path)
+                        return []
+                    raise RuntimeError(
+                        "Hybrid mode found no clips satisfying the custom AI instructions and minimum score."
+                    )
         elif polish_mode == "auto" and llm_client.should_use_llm_for_social_copy(cfg):
             # Opportunistically upgrade social post_title/description/hashtags if a Cloud LLM or Ollama is active
             refine_with_llm(
@@ -3111,7 +3228,7 @@ def find_clips(
         _save(local_clips, clips_path, details, backup=True)
         _write_clips_meta(
             workspace, clips_path, transcript, mode, max_clips, ccfg, len(local_clips),
-            count_mode=count_mode, min_score=eff_min,
+            count_mode=count_mode, min_score=eff_min, ai_instructions=ai_instructions,
         )
         return local_clips
 
@@ -3171,6 +3288,7 @@ def find_clips(
                     build_prompt(
                         chunk, i, len(chunks), ccfg, as_object=True, tagger=tagger, per_chunk=rng, lang=lang,
                         used_titles=seen_titles, used_tags=seen_tags, count_mode=count_mode, min_score=eff_min,
+                        ai_instructions=ai_instructions,
                     ),
                     resolved=resolved,
                 )
@@ -3197,6 +3315,16 @@ def find_clips(
 
         norm = normalize_clips(items, segs, ccfg, snap=True, default_score=None, tcfg=tcfg, lang=lang)
         kept = dedupe(norm, ratio)
+        if face_constraint is not None and kept:
+            kept, _ = clip_constraints.apply_visual_constraints(
+                kept,
+                workspace,
+                cfg,
+                ai_instructions,
+                count_mode=count_mode,
+                max_clips=max_clips,
+                bounds_fn=clip_bounds,
+            )
 
         if count_mode == "auto":
             has_scores = any(c.get("score") is not None for c in kept)
@@ -3274,7 +3402,7 @@ def find_clips(
         _save(clips, clips_path, backup=True)
         _write_clips_meta(
             workspace, clips_path, transcript, mode, max_clips, ccfg, len(clips),
-            count_mode=count_mode, min_score=eff_min,
+            count_mode=count_mode, min_score=eff_min, ai_instructions=ai_instructions,
         )
         return clips
 
@@ -3292,7 +3420,7 @@ def find_clips(
         rng = per_chunk_range(chunk, cfg, len(chunks), max_clips, count_mode=count_mode, min_score=eff_min)
         prompt = build_prompt(
             chunk, i, len(chunks), ccfg, tagger=tagger, per_chunk=rng, lang=lang,
-            count_mode=count_mode, min_score=eff_min,
+            count_mode=count_mode, min_score=eff_min, ai_instructions=ai_instructions,
         )
         (prompts_dir / f"prompt_{i:02d}.txt").write_text(prompt, encoding="utf-8")
     print(f"[find] wrote {len(chunks)} prompt file(s) to {prompts_dir}/"
@@ -3304,6 +3432,16 @@ def find_clips(
             raise ValueError(f"{clips_path} does not contain valid JSON")
         norm = normalize_clips(raw_items, segs, ccfg, snap=False, tcfg=tcfg, lang=lang)
         kept = dedupe(norm, ratio)
+        if face_constraint is not None and kept:
+            kept, _ = clip_constraints.apply_visual_constraints(
+                kept,
+                workspace,
+                cfg,
+                ai_instructions,
+                count_mode=count_mode,
+                max_clips=max_clips,
+                bounds_fn=clip_bounds,
+            )
         if count_mode == "auto":
             has_scores = any(c.get("score") is not None for c in kept)
             skipped = (

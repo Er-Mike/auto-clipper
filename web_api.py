@@ -27,6 +27,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import buffer_pub
+import clip_constraints
 import clip_finder
 import config_store
 import downloader
@@ -264,6 +265,10 @@ def _sanitize_ui_state(raw: Any) -> dict[str, Any]:
             plist = _sanitize_platform_list(raw.get(key))
             if plist is not None:
                 out[key] = plist
+
+    ai_instructions = raw.get("ai_instructions")
+    if isinstance(ai_instructions, str):
+        out["ai_instructions"] = clip_constraints.clean_instructions(ai_instructions)
 
     return out
 
@@ -887,6 +892,7 @@ class RunPipelineRequest(BaseModel):
     count_mode: str = "auto"
     max_clips: int = 8
     min_score: float = 6.0
+    ai_instructions: str = ""
     layout: str = "smart_split"
     split_preset: str = "cam_bottom_left"
     profile: str = ""
@@ -1370,6 +1376,9 @@ def _build_main_command(req: RunPipelineRequest) -> tuple[list[str], bool, bool]
     if req.count_mode == "auto":
         min_q = round(min(9.5, max(1.0, float(req.min_score))) * 2.0) / 2.0
         cmd.extend(["--min-score", f"{min_q:.1f}"])
+    ai_instructions = clip_constraints.clean_instructions(req.ai_instructions)
+    if ai_instructions:
+        cmd.extend(["--ai-instructions", ai_instructions])
     cmd.extend(["--layout", req.layout or "smart_split"])
     cmd.extend(["--split-preset", req.split_preset or "cam_bottom_left"])
 
@@ -2384,7 +2393,16 @@ def api_config_pipeline(req: PipelineConfigRequest) -> dict[str, Any]:
     allowed_sections = {
         "download": ("cookies_from_browser", "cookies_file", "force_keyframes_at_cuts"),
         "whisper": ("model", "language", "beam_size", "vad_min_silence_ms"),
-        "clips": ("count_mode", "auto_min_score", "auto_allow_zero", "min_seconds", "max_seconds", "max_clips", "end_pad_seconds"),
+        "clips": (
+            "count_mode",
+            "auto_min_score",
+            "auto_allow_zero",
+            "min_seconds",
+            "max_seconds",
+            "max_clips",
+            "end_pad_seconds",
+            "ai_instructions",
+        ),
         "audio": ("normalize", "target_lufs", "true_peak_db", "lra", "two_pass_loudnorm", "highpass_hz", "cut_silences", "silence_threshold_db", "min_silence_seconds"),
         "cover": ("enabled", "attach_to_mp4", "jpeg_quality", "font", "max_words", "max_lines", "uppercase", "censor_profanity", "show_mood_badge"),
         "encode": ("prefer_nvenc", "nvenc_preset", "nvenc_cq", "x264_preset", "x264_crf", "audio_bitrate"),
@@ -2406,6 +2424,8 @@ def api_config_pipeline(req: PipelineConfigRequest) -> dict[str, Any]:
                         val = str(val or "").strip()
                     elif sec == "download" and k == "force_keyframes_at_cuts":
                         val = bool(val)
+                    elif sec == "clips" and k == "ai_instructions":
+                        val = clip_constraints.clean_instructions(val)
                     sec_patch[k] = val
             if sec_patch:
                 patch[sec] = sec_patch

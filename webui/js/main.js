@@ -220,6 +220,7 @@ const ctx = {
         // Preserve non-config UI chrome preferences while letting factory config.json defaults take effect
         const preservedUi = {
           advanced_open: currentUi.advanced_open,
+          ai_instructions: currentUi.ai_instructions,
           pipeline_stage_tab: currentUi.pipeline_stage_tab,
           pause_for_review: currentUi.pause_for_review,
           platforms: currentUi.platforms,
